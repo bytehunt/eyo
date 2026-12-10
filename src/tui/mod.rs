@@ -3,6 +3,7 @@ mod dnd;
 mod draw;
 mod images;
 mod keys;
+mod line;
 pub(crate) mod ops;
 mod preview;
 mod state;
@@ -10,17 +11,22 @@ mod tabs;
 
 pub use ops::{clipboard, edit};
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use self::dnd::Dnd;
 use self::images::Images;
-use self::keys::{Action, Edit};
+use self::keys::{Action, CopyWhat, Edit, Key, Lookup, Place};
+use self::line::Line;
 use self::preview::Previews;
-use self::state::{Clip, Pane, Prompt, State};
+use self::state::{Clip, Pane, Prompt, State, Visual};
 use self::tabs::Tabs;
 use crate::fs::{Entry, Kind, SortKey, archive};
 use crate::render::highlight;
@@ -56,6 +62,97 @@ pub struct Ui {
     medium: crate::view::Medium,
     /// Where the pointer is (0-based row, col): buttons under it light up.
     hover: Option<(u16, u16)>,
+    /// The keys of a chord typed so far (`g`, `,`); a popup lists what can follow.
+    pending: Vec<Key>,
+    help: Option<Help>,
+    /// The spot card (Tab): everything about the file under the cursor.
+    spot: bool,
+    /// How far `J` and `K` scrolled the preview, and of which file.
+    peek: (PathBuf, usize),
+    /// The frecent-folder log for `z`, read when its prompt opens.
+    jumps: Option<String>,
+    /// Shell commands and searches running in the background report here.
+    done_tx: Sender<Done>,
+    done_rx: Receiver<Done>,
+    /// Popups drawn this frame (row, col, rows, cols), 1-based: thumbnails
+    /// under them are held back, since pictures sit above text.
+    cover: Vec<(u16, u16, u16, u16)>,
+}
+
+/// The help screen: every key, filterable.
+#[derive(Default)]
+pub struct Help {
+    scroll: usize,
+    query: Line,
+    typing: bool,
+}
+
+/// Background work finished.
+enum Done {
+    Ran { dir: PathBuf, message: String },
+    Found { dir: PathBuf, label: String, entries: Vec<Entry> },
+}
+
+impl Ui {
+    fn new(geo: Geometry, medium: crate::view::Medium) -> Self {
+        let (done_tx, done_rx) = channel();
+        Ui {
+            geo,
+            images: Images::new(),
+            previews: Previews::new(),
+            summaries: preview::Summaries::new(),
+            opening: None,
+            per_row: 1,
+            layout: Hit::None,
+            crumbs: Vec::new(),
+            tabs: Vec::new(),
+            dnd: Dnd::default(),
+            pressed: None,
+            grabbed: None,
+            buttons: Vec::new(),
+            tab_row: 1,
+            selecting: false,
+            parent: None,
+            medium,
+            hover: None,
+            pending: Vec::new(),
+            help: None,
+            spot: false,
+            peek: (PathBuf::new(), 0),
+            jumps: None,
+            done_tx,
+            done_rx,
+            cover: Vec::new(),
+        }
+    }
+
+    /// Take what background work finished; true when the screen changed.
+    fn finished(&mut self, state: &mut State, screen: &mut Screen) -> io::Result<bool> {
+        let mut any = false;
+        while let Ok(done) = self.done_rx.try_recv() {
+            any = true;
+            match done {
+                Done::Ran { dir, message } => {
+                    state.message = Some(message);
+                    if state.dir == dir {
+                        refresh(state, self, screen)?;
+                    }
+                }
+                Done::Found { dir, label, entries } if state.dir == dir => {
+                    state.message = Some(if entries.is_empty() {
+                        format!("Nothing found for “{label}”")
+                    } else {
+                        format!("Found {} · Esc or h to go back", fmt::count(entries.len(), "item"))
+                    });
+                    if !entries.is_empty() {
+                        state.found(label, entries);
+                    }
+                }
+                Done::Found { .. } => {}
+            }
+        }
+        Ok(any)
+    }
 }
 
 /// What a toolbar or action-bar button does.
@@ -136,15 +233,14 @@ fn dragged(cmd: term::input::Dnd, state: &mut State, ui: &mut Ui) {
 fn pasted(text: &str, state: &mut State) {
     let line: String =
         text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect();
-    match &mut state.prompt {
-        Some(Prompt::Filter(t)) => {
-            t.push_str(&line);
-            state.filter.clone_from(t);
-            state.arrange();
+    if let Some(mut prompt) = state.prompt.take() {
+        if let Some(text) = prompt.line_mut() {
+            text.insert_str(&line);
+            live(&prompt, state);
+            state.prompt = Some(prompt);
             return;
         }
-        Some(Prompt::Rename(t) | Prompt::Create(t)) => return t.push_str(&line),
-        _ => {}
+        state.prompt = Some(prompt);
     }
     let paths: Vec<PathBuf> = dnd::pasted_paths(text).into_iter().filter(|p| p.exists()).collect();
     if !paths.is_empty() {
@@ -286,26 +382,7 @@ pub fn run(
     highlight::warm_up();
     let mut tabs = Tabs::new(State::open(start, ctx.all)?);
     let mut screen = Screen::enter()?;
-    let mut ui = Ui {
-        geo: Geometry::detect(),
-        images: Images::new(),
-        previews: Previews::new(),
-        summaries: preview::Summaries::new(),
-        opening: None,
-        per_row: 1,
-        layout: Hit::None,
-        crumbs: Vec::new(),
-        tabs: Vec::new(),
-        dnd: Dnd::default(),
-        pressed: None,
-        grabbed: None,
-        buttons: Vec::new(),
-        tab_row: 1,
-        selecting: false,
-        parent: None,
-        medium: ctx.thumbs.medium,
-        hover: None,
-    };
+    let mut ui = Ui::new(Geometry::detect(), ctx.thumbs.medium);
     let mut follow = FollowTheme::default();
     let mut input = Reader::new();
     ui.interact(&mut screen, true)?;
@@ -395,7 +472,8 @@ pub fn run(
                 let images = ui.images.collect();
                 let opened = ui.opened(tabs.current());
                 let moved = ui.flush_dnd(tabs.current(), &mut screen)?;
-                if ui.previews.collect() | ui.summaries.collect() | images | opened | moved {
+                let done = ui.finished(tabs.current(), &mut screen)?;
+                if ui.previews.collect() | ui.summaries.collect() | images | opened | moved | done {
                     break;
                 }
             }
@@ -437,6 +515,14 @@ fn mouse(
     screen: &mut Screen,
 ) -> io::Result<Option<bool>> {
     let (row, col) = (m.row, m.column);
+    if let Some(help) = &mut ui.help {
+        match m.kind {
+            MouseEventKind::ScrollDown => help.scroll += 3,
+            MouseEventKind::ScrollUp => help.scroll = help.scroll.saturating_sub(3),
+            _ => {}
+        }
+        return Ok(None);
+    }
     if m.kind == MouseEventKind::Down(MouseButton::Left)
         && let Some(tap) = ui.button_at(row, col)
     {
@@ -615,7 +701,36 @@ fn handle(
         prompted(prompt, key, state, ui, screen)?;
         return Ok(None);
     }
-    let Some(action) = keys::action(key) else { return Ok(None) };
+    if ui.help.is_some() {
+        help_key(key, ui);
+        return Ok(None);
+    }
+    let pressed = keys::key(key);
+    if ui.spot && ui.pending.is_empty() && matches!(pressed.0, KeyCode::Esc | KeyCode::Char('q')) {
+        ui.spot = false;
+        return Ok(None);
+    }
+    ui.pending.push(pressed);
+    let action = match keys::lookup(&ui.pending) {
+        Lookup::More => return Ok(None),
+        Lookup::Run(action) => action,
+        Lookup::Nothing => {
+            ui.pending.clear();
+            return Ok(None);
+        }
+    };
+    ui.pending.clear();
+
+    // Visual mode lasts while the cursor moves; anything else takes the range
+    // as the selection first, so `y`, `d` and friends act on it.
+    let sideways = matches!(state.pane, Pane::Icons | Pane::Gallery)
+        && matches!(action, Action::Left | Action::Right);
+    if state.visual.is_some() && !action.moves() && !sideways {
+        state.commit_visual();
+        if matches!(action, Action::Visual { .. } | Action::Escape) {
+            return Ok(None);
+        }
+    }
     match action {
         Action::NewTab => {
             let dir = state
@@ -632,9 +747,46 @@ fn handle(
         Action::NextTab => tabs.cycle(1),
         Action::PrevTab => tabs.cycle(-1),
         Action::GoTab(i) => tabs.select(i),
+        Action::SwapTab(by) => tabs.swap(by),
         _ => return act(action, tabs.current(), ui, screen),
     }
     Ok(None)
+}
+
+fn help_key(key: event::KeyEvent, ui: &mut Ui) {
+    let Some(help) = &mut ui.help else { return };
+    if help.typing {
+        match keys::edit(key) {
+            Some(Edit::Submit) => help.typing = false,
+            Some(Edit::Cancel) => {
+                help.typing = false;
+                help.query = Line::default();
+            }
+            Some(edit) => {
+                help.query.apply(edit);
+                help.scroll = 0;
+            }
+            None => {}
+        }
+        return;
+    }
+    let Key(code, mods) = keys::key(key);
+    let ctrl = mods.contains(event::KeyModifiers::CONTROL);
+    match code {
+        KeyCode::Char('d') if ctrl => help.scroll += 10,
+        KeyCode::Char('u') if ctrl => help.scroll = help.scroll.saturating_sub(10),
+        KeyCode::Char('j') | KeyCode::Down => help.scroll += 1,
+        KeyCode::Char('k') | KeyCode::Up => help.scroll = help.scroll.saturating_sub(1),
+        KeyCode::PageDown => help.scroll += 20,
+        KeyCode::PageUp => help.scroll = help.scroll.saturating_sub(20),
+        KeyCode::Char('g') | KeyCode::Home => help.scroll = 0,
+        // Clamped to the last page when drawn.
+        KeyCode::Char('G') | KeyCode::End => help.scroll = usize::MAX / 2,
+        KeyCode::Char('/' | 'f') => help.typing = true,
+        KeyCode::Esc if !help.query.text.is_empty() => help.query = Line::default(),
+        KeyCode::Esc | KeyCode::Char('q' | '~') | KeyCode::F(1) => ui.help = None,
+        _ => {}
+    }
 }
 
 fn act(
@@ -658,8 +810,17 @@ fn act(
         Action::Forward => state.go_forward()?,
         Action::PageDown => state.step(page / 2),
         Action::PageUp => state.step(-page / 2),
+        Action::FullDown => state.step(page),
+        Action::FullUp => state.step(-page),
         Action::Top => state.cursor = 0,
         Action::Bottom => state.cursor = state.len().saturating_sub(1),
+        Action::PeekDown | Action::PeekUp => {
+            if let Some(path) = state.current().map(|e| e.path.clone()) {
+                let at = if ui.peek.0 == path { ui.peek.1 } else { 0 };
+                let at = if action == Action::PeekDown { at + 5 } else { at.saturating_sub(5) };
+                ui.peek = (path, at);
+            }
+        }
         Action::Parent | Action::Left => state.up()?,
         Action::Enter | Action::Right => activate(state, ui, screen)?,
         Action::Edit => {
@@ -700,15 +861,16 @@ fn act(
                 report(state, ops::open(&entry.path.clone()).map(|()| format!("Opened {name}")));
             }
         }
-        Action::Home => {
-            if let Some(home) = std::env::home_dir() {
-                state.cd(home)?;
-            }
+        Action::OpenWith if state.current().is_some() => {
+            state.prompt = Some(Prompt::OpenWith(Line::default()));
         }
         Action::Hidden => {
             state.hidden = !state.hidden;
             state.arrange();
             ui.summaries.clear();
+            state.message = Some(
+                if state.hidden { "Showing hidden files" } else { "Hiding hidden files" }.into(),
+            );
         }
         Action::View => {
             state.pane = state.pane.next();
@@ -716,27 +878,61 @@ fn act(
             state.message = Some(format!("{} view", state.pane.name()));
         }
         Action::Sort => state.cycle_sort(),
-        Action::Reverse => {
-            state.order.reverse = !state.order.reverse;
-            state.arrange();
+        Action::SortBy(key, reverse) => {
+            state.sort_by(key, reverse);
+            let by = match key {
+                SortKey::Name => "name",
+                SortKey::Time => "modified time",
+                SortKey::Size => "size",
+                SortKey::Ext => "extension",
+            };
+            let how = if reverse { ", reversed" } else { "" };
+            state.message = Some(format!("Sorted by {by}{how}"));
         }
-        Action::Filter => state.prompt = Some(Prompt::Filter(state.filter.clone())),
+        Action::Linemode(mode) => {
+            state.linemode = mode;
+            state.message = Some(format!("Showing {}", mode.name()));
+        }
+        Action::Filter => state.prompt = Some(Prompt::Filter(Line::new(state.filter.clone()))),
+        Action::Find { back } => {
+            state.prompt = Some(Prompt::Find { line: Line::default(), back, from: state.cursor });
+        }
+        Action::FindNext { back } => match state.find.clone() {
+            Some((query, went_back)) => {
+                if !state.find(&query, state.cursor, back != went_back, true) {
+                    state.message = Some(format!("No match for “{query}”"));
+                }
+            }
+            None => state.message = Some("Nothing to repeat: find with / first".into()),
+        },
+        Action::Search { content } => {
+            state.prompt = Some(Prompt::Search { line: Line::default(), content });
+        }
+        Action::Jump => {
+            ui.jumps = crate::jump::load().ok();
+            state.prompt = Some(Prompt::Jump(Line::default()));
+        }
+        Action::Fzf => fzf(state, ui, screen)?,
         Action::Mark => {
             state.toggle_mark();
             state.step(1);
         }
         Action::MarkAll => state.mark_all(),
+        Action::Invert => state.invert(),
+        Action::Visual { unset } if state.len() > 0 => {
+            state.visual = Some(Visual { anchor: state.cursor, unset });
+        }
         Action::Yank | Action::Cut => {
             let items = state.targets();
             let clip = if action == Action::Cut { Clip::Cut } else { Clip::Copy };
-            let verb = if clip == Clip::Cut { "Cut" } else { "Copied" };
+            let verb = if clip == Clip::Cut { "Cut" } else { "Yanked" };
             let message = format!("{verb} {}", fmt::count(items.len(), "item"));
             report(state, clipboard::store(clip, &items).map(|()| message));
             state.marked.clear();
         }
-        Action::Paste => {
+        Action::Paste { force } => {
             if let Some((clip, items)) = clipboard::load() {
-                let result = ops::paste(clip, &items, &state.dir);
+                let result = ops::paste_over(clip, &items, &state.dir, force);
                 if clip == Clip::Cut && result.is_ok() {
                     clipboard::clear();
                 }
@@ -744,52 +940,279 @@ fn act(
                 refresh(state, ui, screen)?;
             }
         }
+        Action::Unyank => {
+            clipboard::clear();
+            state.message = Some("Cleared the clipboard".into());
+        }
+        Action::Link { .. } | Action::Hardlink => {
+            let Some((_, items)) = clipboard::load() else {
+                state.message = Some("Nothing yanked to link to".into());
+                return Ok(None);
+            };
+            let result = match action {
+                Action::Link { relative } => ops::link(&items, &state.dir, relative),
+                _ => ops::hardlink(&items, &state.dir),
+            };
+            report(state, result.map(|n| format!("Linked {}", fmt::count(n, "item"))));
+            refresh(state, ui, screen)?;
+        }
+        Action::Rename if state.marked.len() > 1 => bulk_rename(state, ui, screen)?,
         Action::Rename => {
             if let Some(entry) = state.current() {
-                state.prompt = Some(Prompt::Rename(entry.name.clone()));
+                let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+                state.prompt = Some(Prompt::Rename(Line::before_ext(&name, entry.is_dir())));
             }
         }
-        Action::Create => state.prompt = Some(Prompt::Create(String::new())),
+        Action::Create => state.prompt = Some(Prompt::Create(Line::default())),
         Action::Trash if !state.targets().is_empty() => state.prompt = Some(Prompt::Trash),
-        Action::Trash => {}
-        Action::CopyPath => {
-            let paths: Vec<String> =
-                state.targets().iter().map(|p| p.display().to_string()).collect();
-            screen.out.write_all(ops::clipboard(&paths.join("\n")).as_bytes())?;
-            state.message =
-                Some(format!("Copied {} to the clipboard", fmt::count(paths.len(), "path")));
+        Action::Delete if !state.targets().is_empty() => state.prompt = Some(Prompt::Delete),
+        Action::Copy(what) => {
+            let texts: Vec<String> = state
+                .targets()
+                .iter()
+                .filter_map(|p| match what {
+                    CopyWhat::Path => Some(p.display().to_string()),
+                    CopyWhat::Dir => p.parent().map(|d| d.display().to_string()),
+                    CopyWhat::Name => p.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    CopyWhat::Stem => p.file_stem().map(|n| n.to_string_lossy().into_owned()),
+                })
+                .collect();
+            if !texts.is_empty() {
+                screen.out.write_all(ops::clipboard(&texts.join("\n")).as_bytes())?;
+                let noun = match what {
+                    CopyWhat::Path => "path",
+                    CopyWhat::Dir => "folder path",
+                    CopyWhat::Name | CopyWhat::Stem => "name",
+                };
+                let what = match texts.as_slice() {
+                    [one] => format!("“{one}”"),
+                    _ => fmt::count(texts.len(), noun),
+                };
+                state.message = Some(format!("Copied {what} to the clipboard"));
+            }
         }
+        Action::Spot => ui.spot = !ui.spot,
+        Action::Help => ui.help = Some(Help::default()),
+        Action::Shell { block } => {
+            state.prompt = Some(Prompt::Shell { line: Line::default(), block });
+        }
+        Action::Suspend => {
+            ui.interact(screen, false)?;
+            ui.images.hide(&mut screen.out)?;
+            let me = rustix::process::getpid();
+            screen.suspend(|| {
+                rustix::process::kill_process(me, rustix::process::Signal::TSTP)
+                    .map_err(io::Error::from)
+            })?;
+            ui.interact(screen, true)?;
+            ui.geo = Geometry::detect();
+            refresh(state, ui, screen)?;
+        }
+        // One layer at a time, like yazi: the selection, then the filter,
+        // then search results.
         Action::Escape => {
-            ui.selecting = false;
-            state.marked.clear();
-            if !state.filter.is_empty() {
+            ui.spot = false;
+            if ui.selecting || !state.marked.is_empty() {
+                ui.selecting = false;
+                state.marked.clear();
+            } else if !state.filter.is_empty() {
                 state.filter.clear();
                 state.arrange();
+            } else {
+                state.leave_search();
             }
         }
         Action::Reload => refresh(state, ui, screen)?,
-        Action::NewTab
+        Action::Go(place) => {
+            let home = std::env::home_dir();
+            let env = |var| std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
+            let target = match place {
+                Place::Home => home,
+                Place::Config => env("XDG_CONFIG_HOME").or(home.map(|h| h.join(".config"))),
+                Place::Downloads => env("XDG_DOWNLOAD_DIR").or(home.map(|h| h.join("Downloads"))),
+                Place::Tmp => Some(std::env::temp_dir()),
+            };
+            match target {
+                Some(dir) => reveal(state, &dir),
+                None => state.message = Some("no home folder".into()),
+            }
+        }
+        Action::Cd => state.prompt = Some(Prompt::Cd(Line::default())),
+        Action::Follow => match state.current().filter(|e| e.symlink).map(|e| e.path.clone()) {
+            Some(link) => match std::fs::canonicalize(&link) {
+                Ok(target) => reveal(state, &target),
+                Err(e) => state.message = Some(crate::fs::explain(&link, &e)),
+            },
+            None => state.message = Some("Not a symlink".into()),
+        },
+        Action::OpenWith
+        | Action::Visual { .. }
+        | Action::Trash
+        | Action::Delete
+        | Action::NewTab
         | Action::CloseTab
         | Action::NextTab
         | Action::PrevTab
-        | Action::GoTab(_) => {}
+        | Action::GoTab(_)
+        | Action::SwapTab(_) => {}
     }
     Ok(None)
 }
 
+/// Show `path`: a folder is entered, anything else is selected in its folder.
+fn reveal(state: &mut State, path: &Path) {
+    let (dir, name) = if path.is_dir() {
+        (path.to_path_buf(), None)
+    } else {
+        let Some(parent) = path.parent() else { return };
+        (parent.to_path_buf(), path.file_name().map(|n| n.to_string_lossy().into_owned()))
+    };
+    match state.cd(dir.clone()) {
+        Ok(()) => {
+            if let Some(name) = name {
+                state.focus(&name);
+            }
+        }
+        Err(e) => state.message = Some(crate::fs::explain(&dir, &e)),
+    }
+}
+
+/// `r` with several selected: their names in `$EDITOR`, one per line.
+fn bulk_rename(state: &mut State, ui: &mut Ui, screen: &mut Screen) -> io::Result<()> {
+    let paths = state.targets();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let file = std::env::temp_dir().join(format!("eyo-rename-{}-{stamp}.txt", std::process::id()));
+    {
+        // create_new: never write through a link someone left at this name.
+        let mut out = std::fs::File::create_new(&file)?;
+        out.write_all(ops::bulk_names(&state.dir, &paths).as_bytes())?;
+    }
+    ui.interact(screen, false)?;
+    ui.images.hide(&mut screen.out)?;
+    let edited = screen.suspend(|| ops::edit(&file, None));
+    ui.interact(screen, true)?;
+    let text = edited.and_then(|()| std::fs::read_to_string(&file));
+    let _ = std::fs::remove_file(&file);
+    state.message = Some(match text.map(|t| ops::bulk_plan(&state.dir, &paths, &t)) {
+        Err(e) => e.to_string(),
+        Ok(Err(why)) => why,
+        Ok(Ok(plan)) if plan.is_empty() => "Nothing renamed".into(),
+        Ok(Ok(plan)) => match ops::bulk_apply(&plan) {
+            Ok(n) => {
+                for (from, to) in &plan {
+                    state.renamed(from, to.clone());
+                }
+                state.marked.clear();
+                format!("Renamed {}", fmt::count(n, "item"))
+            }
+            Err(e) => e.to_string(),
+        },
+    });
+    refresh(state, ui, screen)
+}
+
+/// `Z`: pick anything below here with fzf.
+fn fzf(state: &mut State, ui: &mut Ui, screen: &mut Screen) -> io::Result<()> {
+    ui.interact(screen, false)?;
+    ui.images.hide(&mut screen.out)?;
+    let dir = state.dir.clone();
+    let mut picked = None;
+    let ran = screen.suspend(|| {
+        let out = Command::new("fzf")
+            .current_dir(&dir)
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()?;
+        picked =
+            out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        Ok(())
+    });
+    ui.interact(screen, true)?;
+    match ran {
+        Ok(()) => {
+            if let Some(path) = picked.filter(|p| !p.is_empty()) {
+                reveal(state, &dir.join(path));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            state.message = Some("Z needs fzf, which isn't installed".into());
+        }
+        Err(e) => state.message = Some(e.to_string()),
+    }
+    refresh(state, ui, screen)
+}
+
+/// What typing does before Enter: the filter narrows, find moves the cursor.
+fn live(prompt: &Prompt, state: &mut State) {
+    match prompt {
+        Prompt::Filter(line) => {
+            state.filter.clone_from(&line.text);
+            state.arrange();
+        }
+        Prompt::Find { line, back, from } if !state.find(&line.text, *from, *back, true) => {
+            state.cursor = (*from).min(state.len().saturating_sub(1));
+        }
+        _ => {}
+    }
+}
+
 fn prompted(
+    mut prompt: Prompt,
+    key: event::KeyEvent,
+    state: &mut State,
+    ui: &mut Ui,
+    screen: &mut Screen,
+) -> io::Result<()> {
+    if prompt.line().is_none() {
+        return answered(prompt, key, state, ui, screen);
+    }
+    let Some(edit) = keys::edit(key) else {
+        state.prompt = Some(prompt);
+        return Ok(());
+    };
+    match edit {
+        Edit::Submit => return submit(prompt, state, ui, screen),
+        Edit::Cancel => {
+            match prompt {
+                Prompt::Filter(_) => {
+                    state.filter.clear();
+                    state.arrange();
+                }
+                Prompt::Find { from, .. } => state.cursor = from.min(state.len().saturating_sub(1)),
+                _ => {}
+            }
+            ui.jumps = None;
+            return Ok(());
+        }
+        Edit::Complete => {
+            if let Prompt::Cd(line) = &mut prompt {
+                complete(line, &state.dir);
+            }
+        }
+        edit => {
+            if prompt.line_mut().is_some_and(|l| l.apply(edit)) {
+                live(&prompt, state);
+            }
+        }
+    }
+    state.prompt = Some(prompt);
+    Ok(())
+}
+
+/// The yes-or-no questions: `y` goes ahead, anything else cancels.
+fn answered(
     prompt: Prompt,
     key: event::KeyEvent,
     state: &mut State,
     ui: &mut Ui,
     screen: &mut Screen,
 ) -> io::Result<()> {
-    let Some(edit) = keys::edit(key) else {
-        state.prompt = Some(prompt);
-        return Ok(());
-    };
-    match (prompt, edit) {
-        (Prompt::Trash, Edit::Insert('y' | 'Y')) => {
+    let edit = keys::edit(key);
+    let yes = matches!(edit, Some(Edit::Insert('y' | 'Y')));
+    match prompt {
+        Prompt::Trash if yes => {
             let targets = state.targets();
             let n = targets.len();
             report(
@@ -801,8 +1224,17 @@ fn prompted(
             state.marked.clear();
             refresh(state, ui, screen)?;
         }
-        (Prompt::Trash, _) => {}
-        (Prompt::Drop(paths), Edit::Insert('y' | 'Y') | Edit::Submit) => {
+        Prompt::Delete if yes => {
+            let targets = state.targets();
+            let n = targets.len();
+            report(
+                state,
+                ops::delete(&targets).map(|()| format!("Deleted {}", fmt::count(n, "item"))),
+            );
+            state.marked.clear();
+            refresh(state, ui, screen)?;
+        }
+        Prompt::Drop(paths) if yes || edit == Some(Edit::Submit) => {
             let dir = state.dir.clone();
             report(
                 state,
@@ -811,58 +1243,192 @@ fn prompted(
             );
             refresh(state, ui, screen)?;
         }
-        (Prompt::Drop(_), _) => {}
-        (Prompt::Filter(_), Edit::Cancel) => {
-            state.filter.clear();
-            state.arrange();
-        }
-        (Prompt::Filter(_), Edit::Submit) => {}
-        (Prompt::Filter(mut text), edit) => {
-            match edit {
-                Edit::Insert(c) => text.push(c),
-                _ => drop(text.pop()),
-            }
-            state.filter.clone_from(&text);
-            state.arrange();
-            state.prompt = Some(Prompt::Filter(text));
-        }
-        (Prompt::Rename(_) | Prompt::Create(_), Edit::Cancel) => {}
-        (Prompt::Rename(name), Edit::Submit) => {
-            if let Some(path) = state.current().map(|e| e.path.clone()) {
-                match ops::rename(&path, &name) {
-                    Ok(_) => {
-                        refresh(state, ui, screen)?;
-                        state.focus(&name);
-                    }
-                    Err(e) => state.message = Some(e.to_string()),
-                }
-            }
-        }
-        (Prompt::Create(name), Edit::Submit) => match ops::create(&state.dir, &name) {
-            Ok(_) => {
-                refresh(state, ui, screen)?;
-                state.focus(name.trim_end_matches('/'));
-            }
-            Err(e) => state.message = Some(e.to_string()),
-        },
-        (Prompt::Rename(mut text), edit) => {
-            edit_text(&mut text, edit);
-            state.prompt = Some(Prompt::Rename(text));
-        }
-        (Prompt::Create(mut text), edit) => {
-            edit_text(&mut text, edit);
-            state.prompt = Some(Prompt::Create(text));
-        }
+        _ => {}
     }
     Ok(())
 }
 
-fn edit_text(text: &mut String, edit: Edit) {
-    match edit {
-        Edit::Insert(c) => text.push(c),
-        Edit::Backspace => drop(text.pop()),
-        Edit::Submit | Edit::Cancel => {}
+fn submit(prompt: Prompt, state: &mut State, ui: &mut Ui, screen: &mut Screen) -> io::Result<()> {
+    match prompt {
+        Prompt::Filter(_) => {}
+        Prompt::Find { line, back, .. } => {
+            if !line.text.is_empty() {
+                state.find = Some((line.text, back));
+            }
+        }
+        Prompt::Rename(line) => {
+            let Some(path) = state.current().map(|e| e.path.clone()) else { return Ok(()) };
+            match ops::rename(&path, &line.text) {
+                Ok(to) => {
+                    state.renamed(&path, to.clone());
+                    refresh(state, ui, screen)?;
+                    focus_path(state, &to);
+                }
+                Err(e) => state.message = Some(e.to_string()),
+            }
+        }
+        Prompt::Create(line) => match ops::create(&state.dir, &line.text) {
+            Ok(path) => {
+                refresh(state, ui, screen)?;
+                focus_path(state, &path);
+            }
+            Err(e) => state.message = Some(e.to_string()),
+        },
+        Prompt::Shell { line, .. } | Prompt::OpenWith(line) if line.text.trim().is_empty() => {}
+        Prompt::Shell { line, block: true } => {
+            let (dir, files) = (state.dir.clone(), state.targets());
+            ui.interact(screen, false)?;
+            ui.images.hide(&mut screen.out)?;
+            let ran = screen.suspend(|| {
+                let status = ops::shell(&line.text, &dir, &files).status()?;
+                let code = status.code().map_or_else(|| "killed".into(), |c| format!("exit {c}"));
+                print!("\n\x1b[2m[{code}] press Enter to go back to eyo\x1b[0m");
+                io::stdout().flush()?;
+                let mut tty = term::open_tty()?;
+                let mut byte = [0u8];
+                while tty.read(&mut byte)? == 1 && !matches!(byte[0], b'\n' | b'\r') {}
+                Ok(())
+            });
+            ui.interact(screen, true)?;
+            if let Err(e) = ran {
+                state.message = Some(e.to_string());
+            }
+            state.marked.clear();
+            refresh(state, ui, screen)?;
+        }
+        Prompt::Shell { line, block: false } => {
+            let (dir, files) = (state.dir.clone(), state.targets());
+            let mut command = ops::shell(&line.text, &dir, &files);
+            command.stdin(Stdio::null());
+            let tx = ui.done_tx.clone();
+            let cmd = line.text.clone();
+            std::thread::spawn(move || {
+                let last = |bytes: &[u8]| {
+                    String::from_utf8_lossy(bytes)
+                        .lines()
+                        .rfind(|l| !l.trim().is_empty())
+                        .map(|l| l.trim().to_owned())
+                };
+                let message = match command.output() {
+                    Ok(out) if out.status.success() => match last(&out.stdout) {
+                        Some(line) => format!("✓ {cmd} · {line}"),
+                        None => format!("✓ {cmd}"),
+                    },
+                    Ok(out) => {
+                        let why = last(&out.stderr).unwrap_or_else(|| out.status.to_string());
+                        format!("✗ {cmd} · {why}")
+                    }
+                    Err(e) => format!("✗ {cmd} · {e}"),
+                };
+                let _ = tx.send(Done::Ran { dir, message });
+            });
+            state.message = Some(format!("Running {}…", line.text));
+            state.marked.clear();
+        }
+        Prompt::OpenWith(line) => {
+            let files = state.targets();
+            let run = format!("{} \"$@\"", line.text.trim());
+            let spawned = ops::shell(&run, &state.dir, &files)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            report(
+                state,
+                spawned.map(|_| {
+                    format!("Opened {} with {}", fmt::count(files.len(), "item"), line.text.trim())
+                }),
+            );
+        }
+        Prompt::Cd(line) => {
+            let text = line.text.trim();
+            if !text.is_empty() {
+                let path = expand(text, &state.dir);
+                if path.exists() {
+                    reveal(state, &path);
+                } else {
+                    state.message = Some(format!("No such folder: {text}"));
+                }
+            }
+        }
+        Prompt::Jump(line) => {
+            let target = ui.jumps.take().and_then(|log| jump_to(&log, &line.text, &state.dir));
+            match target {
+                Some(dir) => reveal(state, Path::new(&dir)),
+                None => state.message = Some(format!("No folder matches “{}”", line.text)),
+            }
+        }
+        Prompt::Search { line, content } => {
+            let query = line.text;
+            if !query.is_empty() {
+                let (tx, dir, hidden) = (ui.done_tx.clone(), state.dir.clone(), state.hidden);
+                state.message = Some(format!("Searching for “{query}”…"));
+                std::thread::spawn(move || {
+                    let entries = if content {
+                        ops::search_contents(&dir, &query, hidden)
+                    } else {
+                        ops::search_names(&dir, &query, hidden)
+                    };
+                    let label = if content { format!("{query} in contents") } else { query };
+                    let _ = tx.send(Done::Found { dir, label, entries });
+                });
+            }
+        }
+        Prompt::Trash | Prompt::Delete | Prompt::Drop(_) => {}
     }
+    Ok(())
+}
+
+fn focus_path(state: &mut State, path: &Path) {
+    let found = state.entries().position(|e| e.path == path);
+    if let Some(i) = found {
+        state.cursor = i;
+    }
+}
+
+/// `~` is home; anything relative starts at `dir`.
+fn expand(text: &str, dir: &Path) -> PathBuf {
+    match text.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            let home = std::env::home_dir().unwrap_or_default();
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => dir.join(text),
+    }
+}
+
+/// Tab in the go-to prompt: complete the last part as far as the folder allows.
+fn complete(line: &mut Line, dir: &Path) {
+    let text = line.text.clone();
+    let (head, part) = match text.rfind('/') {
+        Some(i) => (&text[..=i], &text[i + 1..]),
+        None => ("", text.as_str()),
+    };
+    let base = if head.is_empty() { dir.to_path_buf() } else { expand(head, dir) };
+    let Ok(read) = std::fs::read_dir(&base) else { return };
+    let mut names: Vec<(String, bool)> = read
+        .filter_map(Result::ok)
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir()))
+        .filter(|(n, _)| n.starts_with(part) && (part.starts_with('.') || !n.starts_with('.')))
+        .collect();
+    names.sort();
+    let Some((first, _)) = names.first() else { return };
+    let common = names.iter().fold(first.clone(), |acc, (n, _)| {
+        acc.chars().zip(n.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect()
+    });
+    let slash = if names.len() == 1 && names[0].1 { "/" } else { "" };
+    line.set(format!("{head}{common}{slash}"));
+}
+
+/// The best frecent folder for `query`, not counting where we are.
+pub(crate) fn jump_to(log: &str, query: &str, here: &Path) -> Option<String> {
+    let dirs = crate::jump::fold(log);
+    let keywords: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
+    crate::jump::matches(&dirs, &keywords, crate::jump::now())
+        .into_iter()
+        .map(|h| h.dir.path)
+        .find(|p| Path::new(p) != here && crate::jump::exists(p))
+        .map(str::to_owned)
 }
 
 fn report(state: &mut State, result: io::Result<String>) {
@@ -883,26 +1449,34 @@ mod tests {
     use super::*;
 
     fn ui(layout: Hit) -> Ui {
+        let geo = Geometry { cols: 100, rows: 30, cell_w: 10, cell_h: 20 };
         Ui {
-            geo: Geometry { cols: 100, rows: 30, cell_w: 10, cell_h: 20 },
-            images: Images::new(),
-            previews: Previews::new(),
-            summaries: preview::Summaries::new(),
-            opening: None,
-            dnd: Dnd::default(),
-            pressed: None,
-            grabbed: None,
             buttons: vec![(0, 0, 3, Tap::Back)],
             tab_row: draw::BAR,
-            selecting: false,
-            parent: None,
-            medium: crate::view::Medium::Off,
-            hover: None,
             per_row: 4,
             layout,
             crumbs: vec![(1, 2, PathBuf::from("/home")), (5, 9, PathBuf::from("/home/me"))],
-            tabs: Vec::new(),
+            ..Ui::new(geo, crate::view::Medium::Off)
         }
+    }
+
+    #[test]
+    fn completes_paths_and_expands_home() {
+        let dir = std::env::temp_dir().join(format!("eyo-complete-{}", std::process::id()));
+        for sub in ["projects/eyo", "projects/eyot", "pictures"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let mut line = Line::new("pro");
+        complete(&mut line, &dir);
+        assert_eq!(line.text, "projects/");
+        line.insert_str("e");
+        complete(&mut line, &dir);
+        assert_eq!(line.text, "projects/eyo", "stops where the names part");
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(expand("~/x", &dir), home.join("x"));
+        assert_eq!(expand("~", &dir), home);
+        assert_eq!(expand("a/b", &dir), dir.join("a/b"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

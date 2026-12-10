@@ -12,7 +12,7 @@ use crate::ui::fmt;
 use crate::ui::theme::{self, ansi};
 use crate::view::look;
 
-type Key = (PathBuf, u16, u16, bool);
+type Key = (PathBuf, u16, u16, bool, usize);
 
 /// Everything the preview pane shows for one entry, built off the main thread.
 pub struct Preview {
@@ -23,6 +23,8 @@ pub struct Preview {
     pub titles: [String; 2],
     /// The Information rows, Finder style.
     pub fields: Vec<(&'static str, String)>,
+    /// Lines skipped at the top of `body` (`J` and `K`), after clamping to the end.
+    pub skipped: usize,
 }
 
 /// Previews built in the background and kept, so moving the cursor never
@@ -55,8 +57,9 @@ impl Previews {
         width: u16,
         height: u16,
         hidden: bool,
+        skip: usize,
     ) -> Option<Arc<Preview>> {
-        let key = (entry.path.clone(), width, height, hidden);
+        let key = (entry.path.clone(), width, height, hidden, skip);
         self.wanted.lock().expect("never poisoned").insert(key.clone());
         if let Some(ready) = self.ready.get(&key) {
             return ready.clone();
@@ -69,7 +72,7 @@ impl Previews {
         let wanted = self.wanted.clone();
         scope.spawn(move |_| {
             let still = wanted.lock().expect("never poisoned").contains(&key);
-            let preview = still.then(|| build(&entry, width.into(), height.into(), hidden));
+            let preview = still.then(|| build(&entry, width.into(), height.into(), hidden, skip));
             let _ = tx.send((generation, key, preview));
         });
         None
@@ -107,16 +110,16 @@ pub fn hero_rows(height: u16) -> u16 {
     (height * 11 / 20).max(4).min(height)
 }
 
-fn build(entry: &Entry, width: usize, height: usize, hidden: bool) -> Preview {
+fn build(entry: &Entry, width: usize, height: usize, hidden: bool, skip: usize) -> Preview {
     let inner = width.saturating_sub(4);
-    let body = match entry.kind() {
-        Kind::Folder => folder(entry, inner, height, hidden),
-        _ if archive::is_archive(&entry.path) => archive(entry, inner, height),
-        Kind::Code | Kind::Prose | Kind::Empty => text(entry, inner, height),
-        _ => Vec::new(),
+    let (body, skipped) = match entry.kind() {
+        Kind::Folder => folder(entry, inner, height, hidden, skip),
+        _ if archive::is_archive(&entry.path) => (archive(entry, inner, height), 0),
+        Kind::Code | Kind::Prose | Kind::Empty => text(entry, inner, height, skip),
+        _ => (Vec::new(), 0),
     };
     let (title, subtitle) = look::titles(entry, hidden, width);
-    Preview { body, titles: [title, subtitle], fields: look::fields(entry) }
+    Preview { body, titles: [title, subtitle], fields: look::fields(entry), skipped }
 }
 
 pub fn is_textual(entry: &Entry) -> bool {
@@ -124,36 +127,52 @@ pub fn is_textual(entry: &Entry) -> bool {
         || archive::is_archive(&entry.path)
 }
 
-fn text(entry: &Entry, width: usize, height: usize) -> Vec<String> {
+fn text(entry: &Entry, width: usize, height: usize, skip: usize) -> (Vec<String>, usize) {
     let mut buf = Vec::with_capacity(16 << 10);
     if File::open(&entry.path).and_then(|f| f.take(128 << 10).read_to_end(&mut buf)).is_err() {
-        return vec![format!("{}cannot read{}", ansi::DIM, ansi::RESET)];
+        return (vec![format!("{}cannot read{}", ansi::DIM, ansi::RESET)], 0);
     }
     if buf.is_empty() {
-        return vec![format!("{}empty file{}", ansi::subtle(), ansi::RESET)];
+        return (vec![format!("{}empty file{}", ansi::subtle(), ansi::RESET)], 0);
     }
     let text = String::from_utf8_lossy(&buf);
+    let skip = skip.min(text.lines().count().saturating_sub(1));
     let muted = ansi::fg(theme::get().muted);
-    let number_w = height.to_string().len();
+    let number_w = (skip + height).to_string().len();
     let mut hl = Highlighter::new(&entry.path, &text);
-    text.lines()
-        .take(height)
+    let code_w = width.saturating_sub(number_w + 2);
+    let lines = text
+        .lines()
+        .take(skip + height)
         .enumerate()
-        .map(|(i, line)| {
-            let (code, _) = hl.cut(line, width.saturating_sub(number_w + 2));
-            format!("{muted}{:>number_w$}{}  {code}{}", i + 1, ansi::RESET, ansi::RESET)
+        .filter_map(|(i, line)| {
+            // Skipped lines still go through the highlighter, which carries
+            // state (strings, comments) from one line to the next.
+            let (code, _) = hl.cut(line, code_w);
+            (i >= skip).then(|| {
+                format!("{muted}{:>number_w$}{}  {code}{}", i + 1, ansi::RESET, ansi::RESET)
+            })
         })
-        .collect()
+        .collect();
+    (lines, skip)
 }
 
-fn folder(entry: &Entry, width: usize, height: usize, hidden: bool) -> Vec<String> {
+fn folder(
+    entry: &Entry,
+    width: usize,
+    height: usize,
+    hidden: bool,
+    skip: usize,
+) -> (Vec<String>, usize) {
     let Ok(mut children) = fs::list(&entry.path, hidden) else {
-        return vec![format!("{}no access{}", ansi::DIM, ansi::RESET)];
+        return (vec![format!("{}no access{}", ansi::DIM, ansi::RESET)], 0);
     };
     if children.is_empty() {
-        return vec![format!("{}empty folder{}", ansi::subtle(), ansi::RESET)];
+        return (vec![format!("{}empty folder{}", ansi::subtle(), ansi::RESET)], 0);
     }
     Order { key: SortKey::Name, reverse: false }.sort(&mut children);
+    let skip = skip.min(children.len().saturating_sub(1));
+    let children = &children[skip..];
     let more = children.len().saturating_sub(height);
     let mut lines: Vec<String> = children
         .iter()
@@ -167,7 +186,7 @@ fn folder(entry: &Entry, width: usize, height: usize, hidden: bool) -> Vec<Strin
     if more > 0 {
         lines.push(format!("{}  … {more} more{}", ansi::subtle(), ansi::RESET));
     }
-    lines
+    (lines, skip)
 }
 
 /// What's inside, top level first, without unpacking anything.

@@ -1,10 +1,10 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use unicode_width::UnicodeWidthStr;
 
 use super::images::Placement;
-use super::keys::Action;
+use super::keys::{self, Action, Linemode};
 use super::preview;
 use super::state::{Clip, Pane, Prompt, State};
 use super::tabs::Tabs;
@@ -82,6 +82,19 @@ pub fn frame<'s>(
     if dock > 0 {
         dock_bar(out, state, ui, w, h)?;
     }
+
+    // Popups go last, over everything; pictures under them wait until they close.
+    ui.cover.clear();
+    spot(out, state, ui, scope, (w, top, body))?;
+    input(out, state, ui, w, top)?;
+    which_key(out, ui, w, (top, body))?;
+    help(out, ui, w, h)?;
+    let cover = &ui.cover;
+    placements.retain(|p| {
+        !cover.iter().any(|&(row, col, rows, cols)| {
+            p.row < row + rows && row < p.row + p.rows && p.col < col + cols && col < p.col + p.cols
+        })
+    });
 
     ui.images.show(out, &ctx.thumbs, &placements)?;
     out.extend_from_slice(b"\x1b[?2026l");
@@ -234,11 +247,13 @@ fn path(
     (from, to): (u16, u16),
 ) -> io::Result<()> {
     let (bold, subtle, accent, reset) = (ansi::BOLD, ansi::subtle(), ansi::accent(), ansi::RESET);
-    let filter = match &state.prompt {
-        Some(Prompt::Filter(f)) => format!("  {accent}/{f}{reset}"),
-        _ if !state.filter.is_empty() => format!("  {accent}/{}{reset}", state.filter),
-        _ => String::new(),
+    let mut filter = match &state.search {
+        Some(query) => format!("  {accent}⌕ {query}{reset}"),
+        None => String::new(),
     };
+    if !state.filter.is_empty() {
+        filter.push_str(&format!("  {accent}filter: {}{reset}", state.filter));
+    }
     let count = if ui.geo.cols < NARROW { String::new() } else { fmt::count(state.len(), "item") };
     let room = usize::from(to.saturating_sub(from + 1))
         .saturating_sub(count.width() + 2 + fmt::visible_width(&filter));
@@ -351,7 +366,7 @@ fn entry_row<'s>(
     let bg = if i == state.cursor || target { selection.as_str() } else { bg };
     let mark = if target {
         format!("{}{}⇣", ansi::BOLD, ansi::accent())
-    } else if state.marked.contains(&entry.path) {
+    } else if state.is_marked(i, &entry.path) {
         format!("{}▌", ansi::accent())
     } else if ui.selecting {
         format!("{}·", ansi::subtle())
@@ -409,7 +424,7 @@ fn columns<'s>(
     let state = &*state;
     for (i, entry) in state.entries().enumerate().skip(state.scroll).take(body.into()) {
         let row = top + (i - state.scroll) as u16;
-        let summary = ui.summary(entry, state.hidden);
+        let summary = line_info(ui, state, entry);
         let right = format!("{}{summary}{}", ansi::subtle(), ansi::RESET);
         entry_row(out, state, ui, ctx, scope, (entry, i), (row, x, width), "", &right, placements)?;
     }
@@ -615,7 +630,7 @@ fn gallery<'s>(
             placements.push(Placement { key, row: strip_top, col, cols: tile, rows: img_rows });
         }
         let i = first + slot;
-        let marked = if state.marked.contains(&entry.path) { "● " } else { "" };
+        let marked = if state.is_marked(i, &entry.path) { "● " } else { "" };
         let label = fmt::ellipsize(&format!("{marked}{}", entry.name), usize::from(tile));
         let pad = usize::from(tile).saturating_sub(label.width());
         let (lpad, rpad) = (pad / 2, pad - pad / 2);
@@ -713,7 +728,7 @@ fn grid<'s>(
             placements.push(Placement { key, row, col, cols: tile, rows: img_rows });
         }
 
-        let marked = state.marked.contains(&entry.path);
+        let marked = state.is_marked(i, &entry.path);
         let label = format!("{}{}", if marked { "● " } else { "" }, entry.name);
         let label = fmt::ellipsize(&label, tile.into());
         let pad = usize::from(tile).saturating_sub(label.width());
@@ -764,14 +779,15 @@ fn preview<'s>(
     // Build the neighbours too, so the next step of the cursor is instant.
     for i in [state.cursor + 1, state.cursor.wrapping_sub(1), state.cursor + 2] {
         if let Some(next) = state.entries().nth(i) {
-            ui.previews.want(scope, next, width, height, state.hidden);
+            ui.previews.want(scope, next, width, height, state.hidden, 0);
             if !preview::is_textual(next) {
                 ui.images.want(scope, &ctx.thumbs, next, thumb_px);
             }
         }
     }
 
-    let Some(found) = ui.previews.want(scope, entry, width, height, state.hidden) else {
+    let skip = if ui.peek.0 == entry.path { ui.peek.1 } else { 0 };
+    let Some(found) = ui.previews.want(scope, entry, width, height, state.hidden, skip) else {
         // Still building: the name and kind, which are already known.
         let summary = ui.summary(entry, state.hidden);
         let lines = [
@@ -780,6 +796,9 @@ fn preview<'s>(
         ];
         return centered(out, &lines, x, y + 1, width);
     };
+    if skip > found.skipped {
+        ui.peek.1 = found.skipped;
+    }
 
     // The top: a thumbnail, or a card with the code or the folder's contents.
     let textual = preview::is_textual(entry);
@@ -853,29 +872,37 @@ fn card(out: &mut impl Write, lines: &[String], x: u16, y: u16, width: u16) -> i
 fn bottom(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16, h: u16) -> io::Result<()> {
     let (subtle, accent, reset) = (ansi::subtle(), ansi::accent(), ansi::RESET);
     write!(out, "\x1b[{h};2H")?;
+    let room = usize::from(w).saturating_sub(12);
     match &state.prompt {
-        Some(Prompt::Filter(text)) => return write!(out, "{accent}/{reset}{text}█"),
-        Some(Prompt::Rename(text)) => return write!(out, "{accent}Rename:{reset} {text}█"),
-        Some(Prompt::Create(text)) => {
-            return write!(
-                out,
-                "{accent}New:{reset} {text}█  {subtle}end with / for a folder{reset}"
-            );
+        Some(Prompt::Filter(line)) => {
+            return write!(out, "{accent}Filter:{reset} {}", line.draw(room));
+        }
+        Some(Prompt::Find { line, back, .. }) => {
+            let mark = if *back { '?' } else { '/' };
+            return write!(out, "{accent}{mark}{reset}{}", line.draw(room));
         }
         Some(Prompt::Trash) => {
             let n = state.targets().len();
-            return confirm(out, ui, h, &format!("Move {} to the Trash?", fmt::count(n, "item")));
+            let question = format!("Move {} to the Trash?", fmt::count(n, "item"));
+            return confirm(out, ui, h, &question, Look::On);
+        }
+        Some(Prompt::Delete) => {
+            let n = state.targets().len();
+            let question =
+                format!("Delete {} for good? This can't be undone.", fmt::count(n, "item"));
+            return confirm(out, ui, h, &question, Look::Danger);
         }
         Some(Prompt::Drop(paths)) => {
             let n = paths.len();
-            return confirm(out, ui, h, &format!("Copy {} dropped here?", fmt::count(n, "item")));
+            let question = format!("Copy {} dropped here?", fmt::count(n, "item"));
+            return confirm(out, ui, h, &question, Look::On);
         }
-        None => {}
+        _ => {}
     }
     if let Some(message) = &state.message {
-        return write!(out, "{accent}{message}{reset}");
+        return write!(out, "{accent}{}{reset}", fmt::ellipsize(message, room + 8));
     }
-    if ui.selecting || !state.marked.is_empty() {
+    if (ui.selecting || !state.marked.is_empty()) && state.visual.is_none() {
         return actions(out, state, ui, w, h);
     }
 
@@ -885,7 +912,7 @@ fn bottom(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16, h: u16) -> i
         let verb = if clip == Clip::Cut { "Move" } else { "Paste" };
         right.push((
             format!(" {verb} {} ", fmt::count(items, "item")),
-            Some(Tap::Act(Action::Paste)),
+            Some(Tap::Act(Action::Paste { force: false })),
         ));
     }
     if !narrow {
@@ -900,8 +927,25 @@ fn bottom(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16, h: u16) -> i
     let right_w: usize =
         right.iter().map(|(t, _)| t.width()).sum::<usize>() + 3 * (right.len() - 1);
     let mut x = w.saturating_sub(right_w as u16 + 1);
+    // yazi's mode on the left: normal, or the visual range being (un)selected.
+    let mut from = 2;
+    if !narrow {
+        let (mode, look) = match state.visual {
+            Some(v) if v.unset => (" UNSET ", Look::Danger),
+            Some(_) => (" VISUAL ", Look::On),
+            None if !state.marked.is_empty() => (" SELECT ", Look::On),
+            None => (" NORMAL ", Look::Plain),
+        };
+        write!(out, "{}{mode}{reset} ", button::style(look, false))?;
+        from += mode.width() as u16 + 1;
+        if let Some(v) = state.visual {
+            let n = v.anchor.abs_diff(state.cursor) + 1;
+            write!(out, "{accent}{} {reset}", fmt::count(n, "item"))?;
+            from += fmt::count(n, "item").width() as u16 + 1;
+        }
+    }
     let left = state.current().map(|e| details(e, narrow)).unwrap_or_default();
-    let left = fmt::ellipsize(&left, usize::from(x.saturating_sub(3)));
+    let left = fmt::ellipsize(&left, usize::from(x.saturating_sub(from + 1)));
     write!(out, "{subtle}{left}{reset}")?;
     for (i, (text, tap)) in right.into_iter().enumerate() {
         if i > 0 {
@@ -920,12 +964,278 @@ fn bottom(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16, h: u16) -> i
 }
 
 /// A yes/no question with tappable answers; y and n still work.
-fn confirm(out: &mut impl Write, ui: &mut Ui, h: u16, question: &str) -> io::Result<()> {
+fn confirm(
+    out: &mut impl Write,
+    ui: &mut Ui,
+    h: u16,
+    question: &str,
+    look: Look,
+) -> io::Result<()> {
     write!(out, "{}{question}{}", ansi::accent(), ansi::RESET)?;
     let x = 2 + question.width() as u16 + 2;
-    let yes = button(out, ui, (h, x), " Yes ", Look::On, Tap::Answer(true))?;
+    let yes = button(out, ui, (h, x), " Yes (y) ", look, Tap::Answer(true))?;
     button(out, ui, (h, x + yes + 1), " No ", Look::Plain, Tap::Answer(false))?;
     Ok(())
+}
+
+/// What the Columns view shows right of each name (yazi's line mode).
+fn line_info(ui: &mut Ui, state: &State, entry: &Entry) -> String {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match state.linemode {
+        Linemode::Summary => ui.summary(entry, state.hidden),
+        Linemode::Size if entry.is_dir() => ui.summary(entry, state.hidden),
+        Linemode::Size => fmt::size(entry.len()),
+        Linemode::Perms => entry
+            .meta
+            .as_ref()
+            .map(|m| fmt::permissions(m.permissions().mode()))
+            .unwrap_or_default(),
+        Linemode::Modified => fmt::date(entry.modified()),
+        Linemode::Owner => entry
+            .meta
+            .as_ref()
+            .map(|m| crate::view::look::owner(m.uid(), m.gid()))
+            .unwrap_or_default(),
+        Linemode::None => String::new(),
+    }
+}
+
+/// A floating window, like yazi's: a thin rounded border in the accent
+/// colour over the terminal's own background, `title` set into the top edge
+/// and `footer` into the bottom. `(x, y)` is its top-left cell and
+/// `(width, height)` include the border.
+fn panel(
+    out: &mut impl Write,
+    ui: &mut Ui,
+    (x, y, width, height): (u16, u16, u16, u16),
+    (title, footer): (&str, &str),
+    lines: &[String],
+) -> io::Result<()> {
+    const BG: &str = "\x1b[49m";
+    let (edge, subtle, reset) = (ansi::accent(), ansi::subtle(), ansi::RESET);
+    let inner = usize::from(width.saturating_sub(2));
+    let edge_text = |text: &str| {
+        let text = clip(text, inner.saturating_sub(4));
+        if text.is_empty() {
+            return ("─".repeat(inner), String::new());
+        }
+        let rule = "─".repeat(inner.saturating_sub(fmt::visible_width(&text) + 1));
+        // One rule cell is kept back, to set the footer off from its corner.
+        (rule, format!("{reset}{BG}{subtle}{text}{reset}{BG}{edge}"))
+    };
+    let (rule, title) = edge_text(title);
+    let tail = if title.is_empty() { "" } else { "─" };
+    write!(out, "\x1b[{y};{x}H{BG}{edge}╭{title}{rule}{tail}╮{reset}")?;
+    for row in 1..height.saturating_sub(1) {
+        let line = lines.get(usize::from(row - 1)).map_or("", String::as_str);
+        let text = clip(line, inner.saturating_sub(2));
+        let pad = inner.saturating_sub(2 + fmt::visible_width(&text));
+        let text = text.replace(reset, &format!("{reset}{BG}"));
+        write!(
+            out,
+            "\x1b[{};{x}H{BG}{edge}│{reset}{BG} {text}{:pad$} {edge}│{reset}",
+            y + row,
+            ""
+        )?;
+    }
+    let (rule, footer) = edge_text(footer);
+    let bottom = y + height.saturating_sub(1);
+    let tail = if footer.is_empty() { "" } else { "─" };
+    write!(out, "\x1b[{bottom};{x}H{BG}{edge}╰{rule}{footer}{tail}╯{reset}")?;
+    ui.cover.push((y, x, height, width));
+    Ok(())
+}
+
+/// A key drawn as a small keycap, in the theme's accent.
+fn keycap(label: &str) -> String {
+    format!("{} {label} {}", button::style(Look::On, false), ansi::RESET)
+}
+
+/// Text prompts float in a box under the toolbar; filter, find and the
+/// yes-or-no questions stay on the status row.
+fn input(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16, top: u16) -> io::Result<()> {
+    let Some(prompt) = &state.prompt else { return Ok(()) };
+    let files = || {
+        let n = state.targets().len();
+        format!("$@ is {}, $1 the first", fmt::count(n, "selected file"))
+    };
+    let (title, hint): (String, String) = match prompt {
+        Prompt::Rename(_) => ("Rename".into(), "Enter renames · Esc cancels".into()),
+        Prompt::Create(_) => ("New file".into(), "end with / to make a folder".into()),
+        Prompt::Shell { block: false, .. } => ("Shell".into(), files()),
+        Prompt::Shell { block: true, .. } => ("Shell, then wait".into(), files()),
+        Prompt::OpenWith(_) => ("Open with".into(), "the selected files go last".into()),
+        Prompt::Cd(_) => ("Go to".into(), "Tab completes · ~ is home".into()),
+        Prompt::Jump(line) => {
+            let best = ui
+                .jumps
+                .as_deref()
+                .filter(|_| !line.text.is_empty())
+                .and_then(|log| super::jump_to(log, &line.text, &state.dir));
+            let hint = match best {
+                Some(dir) => format!("→ {}", crate::fs::pretty(Path::new(&dir))),
+                None if line.text.is_empty() => "type part of a folder's name".into(),
+                None => "no match".into(),
+            };
+            ("Jump".into(), hint)
+        }
+        Prompt::Search { content, .. } => {
+            let what = if *content { "Search contents" } else { "Search names" };
+            (what.into(), format!("below {}", crate::fs::pretty(&state.dir)))
+        }
+        _ => return Ok(()),
+    };
+    let Some(line) = prompt.line() else { return Ok(()) };
+    // Right under the file it is about, as wide as its row; else under the toolbar.
+    let (x, y, width) = match anchor(state, ui) {
+        Some((row, col, cols)) => {
+            let width = cols.clamp(36.min(w), 72.min(w));
+            let x = col.min(w.saturating_sub(width) + 1).max(1);
+            let below = row + 3 < ui.geo.rows;
+            (x, if below { row + 1 } else { row.saturating_sub(3).max(top + 1) }, width)
+        }
+        None => {
+            let width = w.saturating_sub(4).min(64);
+            ((w - width) / 2 + 1, top + 1, width)
+        }
+    };
+    let inner = usize::from(width).saturating_sub(4);
+    let hint = fmt::ellipsize(&hint, inner.saturating_sub(4));
+    panel(out, ui, (x, y, width, 3), (&format!("{title}:"), &hint), &[line.draw(inner)])
+}
+
+/// After the first key of a chord: what can follow, like yazi's which-key.
+/// After the first key of a chord: a card in the middle of the view with
+/// what can follow, each key a keycap beside what it does.
+fn which_key(out: &mut impl Write, ui: &mut Ui, w: u16, (top, body): (u16, u16)) -> io::Result<()> {
+    if ui.pending.is_empty() {
+        return Ok(());
+    }
+    let next = keys::next(&ui.pending);
+    let key_w = next.iter().map(|(k, _)| keys::label(*k).width()).max().unwrap_or(1) + 2;
+    let desc_w = next.iter().map(|(_, d)| d.width()).max().unwrap_or(0);
+    let gutter = 4;
+    let cell_w = key_w + 2 + desc_w;
+    // Two columns once a list gets long, if the window has room for them.
+    let fits = usize::from(w.saturating_sub(8)) / (cell_w + gutter);
+    let columns = if next.len() > 6 { fits.clamp(1, 2) } else { 1 };
+    let rows = next.len().div_ceil(columns);
+    let mut lines = vec![String::new()];
+    for r in 0..rows {
+        let mut line = " ".to_owned();
+        // Down the columns first, so a key and its capital (,m ,M) sit together.
+        for c in 0..columns {
+            let Some((key, desc)) = next.get(c * rows + r) else { continue };
+            let label = keys::label(*key);
+            let pad = key_w - (label.width() + 2);
+            let gap = if c > 0 { gutter } else { 0 };
+            let fill = desc_w - desc.width();
+            line.push_str(&format!("{:gap$}{:pad$}{}  {desc}{:fill$}", "", "", keycap(&label), ""));
+        }
+        lines.push(line);
+    }
+    lines.push(String::new());
+
+    let content = columns * cell_w + (columns - 1) * gutter;
+    let width = (content as u16 + 6).max(24).min(w.saturating_sub(2));
+    let height = (lines.len() as u16 + 2).min(body);
+    let x = (w - width) / 2 + 1;
+    let y = top + body.saturating_sub(height) / 2;
+    let chord = keycap(&keys::chord(&ui.pending));
+    let title = match keys::section(&ui.pending) {
+        Some(section) => format!("{chord} {section}"),
+        None => chord,
+    };
+    panel(out, ui, (x, y, width, height), (&title, "Esc cancels"), &lines)
+}
+
+/// The spot card (Tab): everything known about the file, over the view.
+fn spot<'s>(
+    out: &mut impl Write,
+    state: &State,
+    ui: &mut Ui,
+    scope: &rayon::Scope<'s>,
+    (w, top, body): (u16, u16, u16),
+) -> io::Result<()> {
+    if !ui.spot {
+        return Ok(());
+    }
+    let Some(entry) = state.current() else { return Ok(()) };
+    let (subtle, bold, reset) = (ansi::subtle(), ansi::BOLD, ansi::RESET);
+    let mut fields = vec![
+        ("Kind", entry.kind_name().to_string()),
+        (
+            "Size",
+            if entry.is_dir() { ui.summary(entry, state.hidden) } else { fmt::size(entry.len()) },
+        ),
+        ("Path", entry.path.display().to_string()),
+    ];
+    match ui.previews.want(scope, entry, 40, 8, state.hidden, 0) {
+        Some(found) => fields.extend(found.fields.iter().cloned()),
+        None => fields.push(("", "…".into())),
+    }
+    let width = w.saturating_sub(4).min(76);
+    let room = usize::from(width).saturating_sub(4);
+    let label_w = fields.iter().map(|(l, _)| l.len()).max().unwrap_or(0);
+    let name = fmt::ellipsize(&entry.name, room);
+    let mut lines = vec![format!("{bold}{}{name}{reset}", fmt::name_style(entry)), String::new()];
+    for (label, value) in fields {
+        let value = fmt::ellipsize(&value, room.saturating_sub(label_w + 2));
+        lines.push(format!("{subtle}{label:<label_w$}{reset}  {value}"));
+    }
+    lines.push(String::new());
+    let height = (lines.len() as u16 + 2).min(body);
+    let x = (w - width) / 2 + 1;
+    let y = top + body.saturating_sub(height) / 3;
+    panel(out, ui, (x, y, width, height), ("Spot", "Tab or Esc closes · j k move"), &lines)
+}
+
+/// Every key, by section, over the whole screen.
+fn help(out: &mut impl Write, ui: &mut Ui, w: u16, h: u16) -> io::Result<()> {
+    let Some(help) = &ui.help else { return Ok(()) };
+    let (subtle, accent, bold, reset) = (ansi::subtle(), ansi::accent(), ansi::BOLD, ansi::RESET);
+    let query = help.query.text.to_lowercase();
+    let mut rows = Vec::new();
+    for section in keys::KEYMAP {
+        let mut binds = Vec::new();
+        for bind in section.binds.iter().filter(|b| !b.desc.is_empty()) {
+            let keys: Vec<String> = bind.keys.iter().map(|k| keys::chord(k)).collect();
+            let keys = keys.join(" ");
+            if query.is_empty()
+                || keys.to_lowercase().contains(&query)
+                || bind.desc.to_lowercase().contains(&query)
+            {
+                binds.push(format!("  {accent}{keys:<16}{reset} {}", bind.desc));
+            }
+        }
+        if !binds.is_empty() {
+            if !rows.is_empty() {
+                rows.push(String::new());
+            }
+            rows.push(format!("{bold}{}{reset}", section.title));
+            rows.extend(binds);
+        }
+    }
+    let width = w.saturating_sub(4).min(72);
+    let height = h.saturating_sub(4).max(6);
+    let room = usize::from(height).saturating_sub(4);
+    let last = rows.len().saturating_sub(room);
+    let scroll = help.scroll.min(last);
+    let footer = if help.typing {
+        format!("{accent}/{reset}{}", help.query.draw(usize::from(width) - 8))
+    } else if !help.query.text.is_empty() {
+        format!("{subtle}filtered by “{}” · Esc clears{reset}", help.query.text)
+    } else {
+        let at = (scroll * 100).checked_div(last).map(|p| format!(" · {p}%")).unwrap_or_default();
+        format!("{subtle}j k scroll · / filter · Esc closes{at}{reset}")
+    };
+    let mut lines: Vec<String> = rows.into_iter().skip(scroll).take(room).collect();
+    lines.resize(room, String::new());
+    if let Some(help) = &mut ui.help {
+        help.scroll = scroll;
+    }
+    let x = (w - width) / 2 + 1;
+    panel(out, ui, (x, 2, width, height), ("Keys", &footer), &lines)
 }
 
 /// What to do with the selection, as buttons big enough for a thumb. The
@@ -935,7 +1245,7 @@ fn actions(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16, h: u16) -> 
     let (subtle, reset) = (ansi::subtle(), ansi::RESET);
     let mut wanted: Vec<(&str, Action)> = vec![(" Copy ", Action::Yank), (" Cut ", Action::Cut)];
     if clipboard::peek().is_some() {
-        wanted.push((" Paste ", Action::Paste));
+        wanted.push((" Paste ", Action::Paste { force: false }));
     }
     if n == 1 {
         wanted.push((" Rename ", Action::Rename));
@@ -987,4 +1297,69 @@ fn details(entry: &Entry, short: bool) -> String {
         fmt::size(entry.len()),
         fmt::date(entry.modified())
     )
+}
+
+/// Cut styled text at `max` columns from the right, keeping its escape
+/// sequences whole (`fmt::ellipsize` is for plain names).
+fn clip(text: &str, max: usize) -> String {
+    if fmt::visible_width(text) <= max {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut used = 0;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            out.push(c);
+            for c in chars.by_ref() {
+                out.push(c);
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + w + 1 > max {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out.push('…');
+    out.push_str(ansi::RESET);
+    out
+}
+
+/// Where the file under the cursor is drawn: its last row, first column and
+/// width (1-based), for popups that belong to it, like rename.
+fn anchor(state: &State, ui: &Ui) -> Option<(u16, u16, u16)> {
+    let cursor = state.cursor;
+    match ui.layout {
+        Hit::List { left, width, top, height } => {
+            let at = u16::try_from(cursor.checked_sub(state.scroll)?).ok()?;
+            (at < height).then_some((top + 1 + at, left + 3, width.saturating_sub(2)))
+        }
+        Hit::Grid { top, left, tile, pitch, tile_h, per_row, .. } => {
+            let slot = cursor.checked_sub(state.scroll * per_row)?;
+            let (r, c) = (u16::try_from(slot / per_row).ok()?, (slot % per_row) as u16);
+            let row = top + 1 + r * tile_h + tile_h - 1;
+            (row < ui.geo.rows).then_some((row, left + 1 + c * pitch, tile.max(36)))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clips_styled_text_on_the_right() {
+        let styled = format!("{}key{} a long description", ansi::BOLD, ansi::RESET);
+        let cut = clip(&styled, 10);
+        assert_eq!(fmt::visible_width(&cut), 10);
+        assert!(cut.starts_with(ansi::BOLD) && cut.contains("key"));
+        assert_eq!(clip("short", 10), "short");
+    }
 }

@@ -60,6 +60,14 @@ impl Tabs {
         self.active = (self.active as isize + by).rem_euclid(n) as usize;
     }
 
+    /// Move the active tab `by` places, wrapping around.
+    pub fn swap(&mut self, by: isize) {
+        let n = self.list.len() as isize;
+        let to = (self.active as isize + by).rem_euclid(n) as usize;
+        self.list.swap(self.active, to);
+        self.active = to;
+    }
+
     /// Short names for the tab bar.
     pub fn labels(&self) -> Vec<String> {
         self.list
@@ -92,5 +100,10 @@ mod tests {
         assert!(tabs.close(0));
         assert_eq!(tabs.active(), 0);
         assert!(!tabs.close(0), "the last tab stays");
+        tabs.open(std::env::home_dir().unwrap()).unwrap();
+        let before = tabs.labels();
+        tabs.swap(1);
+        assert_eq!(tabs.active(), 0, "wraps to the front");
+        assert_eq!(tabs.labels(), [before[1].clone(), before[0].clone()]);
     }
 }
