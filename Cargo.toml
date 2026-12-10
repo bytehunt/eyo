@@ -1,6 +1,6 @@
 [package]
 name = "eyo"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.100"
 description = "ls with previews — a Finder-like grid for terminals speaking the kitty graphics protocol"
