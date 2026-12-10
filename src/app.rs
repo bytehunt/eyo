@@ -88,7 +88,7 @@ fn execute(cli: &Cli) -> io::Result<bool> {
 fn ls(cli: &Cli, tty: bool) -> io::Result<bool> {
     let ls = &cli.ls;
     if ls.json {
-        let (groups, ok) = Group::collect(&ls.paths, ls.all, ls.order());
+        let (groups, ok) = collect(ls);
         let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
         view::json::groups(&mut out, &groups, ls.all)?;
         out.flush()?;
@@ -99,10 +99,10 @@ fn ls(cli: &Cli, tty: bool) -> io::Result<bool> {
         return view::cat::paths(&ls.paths, &ctx, ls.paging);
     }
     // The default: a tree of icons and names (`-C` side by side), text only, quick on any machine.
-    if tty && !ls.plain && !ls.list && !ls.grid && !ls.group {
+    if tty && !ls.plain && !ls.list && !ls.grid && !ls.group && !ls.directory {
         icons_for(&cli.display, tty);
         let tree = view::tree::Tree {
-            depth: Some(ls.level.max(1)),
+            depth: (!ls.recursive).then_some(ls.level.max(1)),
             all: ls.all,
             ignored: false,
             order: ls.order(),
@@ -114,7 +114,7 @@ fn ls(cli: &Cli, tty: bool) -> io::Result<bool> {
         out.flush()?;
         return Ok(ok);
     }
-    let (groups, ok) = Group::collect(&ls.paths, ls.all, ls.order());
+    let (groups, ok) = collect(ls);
     let layout = if ls.list {
         Layout::List
     } else if ctx.thumbs.medium == Medium::Off {
@@ -126,6 +126,17 @@ fn ls(cli: &Cli, tty: bool) -> io::Result<bool> {
     view::groups(&mut out, groups, layout, ls.group, &ctx)?;
     out.flush()?;
     Ok(ok)
+}
+
+/// What `-d` and `-R` ask for, as groups to list.
+fn collect(ls: &crate::cli::Ls) -> (Vec<Group>, bool) {
+    if ls.directory {
+        Group::themselves(&ls.paths, ls.order())
+    } else if ls.recursive {
+        Group::collect(&Group::below(&ls.paths, ls.all), ls.all, ls.order())
+    } else {
+        Group::collect(&ls.paths, ls.all, ls.order())
+    }
 }
 
 /// The small tools: buffered output, plain in a pipe.

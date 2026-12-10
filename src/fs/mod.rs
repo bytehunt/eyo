@@ -52,6 +52,52 @@ impl Group {
         (loose.into_iter().chain(dirs).collect(), ok)
     }
 
+    /// `ls -d`: the paths themselves as one group, folders included.
+    pub fn themselves(paths: &[PathBuf], order: Order) -> (Vec<Self>, bool) {
+        let mut ok = true;
+        let mut entries: Vec<Entry> = paths
+            .iter()
+            .filter(|path| match std::fs::symlink_metadata(path) {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("eyo: {}", explain(path, &e));
+                    ok = false;
+                    false
+                }
+            })
+            .map(|path| Entry::new(path.clone(), path.display().to_string()))
+            .collect();
+        order.sort(&mut entries);
+        (vec![Self { title: None, entries }], ok)
+    }
+
+    /// `ls -R`: each folder followed by every folder below it, without following links.
+    pub fn below(paths: &[PathBuf], all: bool) -> Vec<PathBuf> {
+        fn walk(dir: &Path, all: bool, out: &mut Vec<PathBuf>) {
+            out.push(dir.to_path_buf());
+            let Ok(read) = std::fs::read_dir(dir) else { return };
+            let mut subs: Vec<(String, PathBuf)> = read
+                .filter_map(Result::ok)
+                .filter(|d| d.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|d| (d.file_name().to_string_lossy().into_owned(), d.path()))
+                .filter(|(name, _)| all || !name.starts_with('.'))
+                .collect();
+            subs.sort_by(|a, b| natural(&a.0, &b.0));
+            for (_, sub) in subs {
+                walk(&sub, all, out);
+            }
+        }
+        let mut out = Vec::new();
+        for path in paths {
+            if path.is_dir() {
+                walk(path, all, &mut out);
+            } else {
+                out.push(path.clone());
+            }
+        }
+        out
+    }
+
     pub fn title(&self) -> String {
         self.title.as_deref().map_or_else(|| "files".to_owned(), pretty)
     }

@@ -9,8 +9,18 @@ use crate::fs::{Order, SortKey};
 /// ls with previews, a file manager, and the small tools around them: a
 /// Finder-like grid for terminals that speak the kitty graphics protocol.
 #[derive(Debug, Parser)]
-#[command(name = "eyo", version, about, args_conflicts_with_subcommands = true)]
+#[command(
+    name = "eyo",
+    version,
+    about,
+    args_conflicts_with_subcommands = true,
+    disable_help_flag = true
+)]
 pub struct Cli {
+    /// Print help (`-h` means human-readable sizes, as in `ls -lh`).
+    #[arg(long, action = clap::ArgAction::Help)]
+    help: Option<bool>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -104,8 +114,8 @@ pub struct Ls {
     /// Files or folders to show; `-` (or nothing, with data piped in) is stdin.
     pub paths: Vec<PathBuf>,
 
-    /// Include entries starting with a dot.
-    #[arg(short, long)]
+    /// Include entries starting with a dot (`-A` too).
+    #[arg(short, long, short_alias = 'A')]
     pub all: bool,
 
     /// List view: small icons with size, kind and date columns.
@@ -120,6 +130,18 @@ pub struct Ls {
     /// Names side by side in columns, like plain `ls`, instead of the tree.
     #[arg(short = 'C', long, conflicts_with_all = ["list", "grid"])]
     pub columns: bool,
+
+    /// One entry per line (the default); overrides `-C`.
+    #[arg(short = '1', overrides_with = "columns")]
+    pub one: bool,
+
+    /// Every level: the whole tree, or with `-l` a listing per folder, like `ls -R`.
+    #[arg(short = 'R', long)]
+    pub recursive: bool,
+
+    /// List folders themselves, not what is inside them.
+    #[arg(short = 'd', long, conflicts_with = "recursive")]
+    pub directory: bool,
 
     /// Levels the default tree goes down.
     #[arg(short = 'L', long, value_name = "N", default_value_t = 1)]
@@ -152,6 +174,18 @@ pub struct Ls {
     /// Sort by size, largest first.
     #[arg(short = 'S', conflicts_with_all = ["sort", "by_time"])]
     pub by_size: bool,
+
+    /// Sort by extension.
+    #[arg(short = 'X', conflicts_with_all = ["sort", "by_time", "by_size"])]
+    pub by_ext: bool,
+
+    /// Accepted for `ls -lh` habits: sizes are always human-readable.
+    #[arg(short = 'h', long = "human-readable")]
+    pub human: bool,
+
+    /// Accepted for `ls -F` habits: icons already show what each entry is.
+    #[arg(short = 'F', long, hide = true)]
+    pub classify: bool,
 
     /// Reverse the sort order.
     #[arg(short, long)]
@@ -353,6 +387,24 @@ pub struct Init {
 }
 
 impl Cli {
+    /// Parse the command line. Plain `eyo` takes `-h` for human-readable sizes, as `ls -lh` does;
+    /// the subcommands keep `-h` for help.
+    pub fn parse() -> Self {
+        fn help(cmd: clap::Command) -> clap::Command {
+            cmd.mut_subcommands(|sub| {
+                let flag = clap::Arg::new("help")
+                    .short('h')
+                    .long("help")
+                    .help("Print help")
+                    .action(clap::ArgAction::Help);
+                help(sub.arg(flag))
+            })
+        }
+        let mut matches = help(Self::command()).get_matches();
+        <Self as clap::FromArgMatches>::from_arg_matches_mut(&mut matches)
+            .unwrap_or_else(|e| e.exit())
+    }
+
     pub fn wants_cat(&self) -> bool {
         let ls = &self.ls;
         ls.cat || (!ls.list && !ls.group && !ls.json && ls.paths.iter().all(|p| p.is_file()))
@@ -361,9 +413,10 @@ impl Cli {
 
 impl Ls {
     pub fn order(&self) -> Order {
-        let key = match (self.by_time, self.by_size) {
-            (true, _) => SortKey::Time,
-            (_, true) => SortKey::Size,
+        let key = match (self.by_time, self.by_size, self.by_ext) {
+            (true, ..) => SortKey::Time,
+            (_, true, _) => SortKey::Size,
+            (.., true) => SortKey::Ext,
             _ => self.sort,
         };
         Order { key, reverse: self.reverse }
@@ -568,5 +621,22 @@ mod tests {
         assert!(
             parse(&["-l", "tree"]).is_err() || parse(&["-l", "tree"]).unwrap().command.is_none()
         );
+    }
+
+    /// `ls` habits: `-lah`, `-ltrh`, `-A`, `-1`, `-R`, `-d`, `-X`, `-F`.
+    #[test]
+    fn ls_flags() {
+        let parse = |a: &[&str]| {
+            Cli::try_parse_from(std::iter::once("eyo").chain(a.iter().copied())).unwrap().ls
+        };
+        let lah = parse(&["-lah"]);
+        assert!(lah.list && lah.all && lah.human);
+        let ltrh = parse(&["-ltrh"]);
+        assert!(ltrh.by_time && ltrh.reverse);
+        assert!(parse(&["-A"]).all);
+        assert!(!parse(&["-C", "-1"]).columns);
+        assert!(parse(&["-lR"]).recursive && parse(&["-ld", "src"]).directory);
+        assert_eq!(parse(&["-X"]).order().key, crate::fs::SortKey::Ext);
+        assert!(parse(&["-alF"]).classify);
     }
 }

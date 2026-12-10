@@ -27,7 +27,7 @@ nix run github:pwnwriter/lsx -- open
 | :--------------- | :---------------- | :------------------------------------------------------------------ |
 | `eyo`            | `ls`, eza         | A tree of Nerd Font icons, names and git marks; `-L 2` goes deeper, `-C` puts names side by side |
 | `eyo -g`         | Finder            | A grid of real thumbnails: images, PDF pages, video frames            |
-| `eyo -l` · `-G`  | `ls -l`           | Icons, sizes, kinds and dates · grouped by kind                     |
+| `eyo -l` · `-G`  | `ls -l`           | Icons, sizes, kinds, dates, permissions and owner · grouped by kind |
 | `eyo file.rs`    | `bat`, `less`     | Highlighted source with git change bars in a full-screen reader     |
 | `cmd \| eyo`      | `bat`, `cat`      | Whatever is piped in: text highlighted, pictures, PDFs, videos shown |
 | `eyo look FILE`  | Quick Look        | A big preview with a Get Info panel                                 |
@@ -42,6 +42,9 @@ nix run github:pwnwriter/lsx -- open
 <p align="center">
   <img src="assets/grid.png" alt="eyo -g: a grid with folder icons and thumbnails of a video, photos, a PDF page, code and an archive" width="900">
 </p>
+
+Your `ls` habits work: `-lah`, `-ltr`, `-lS`, `-X`, `-A`, `-1`, `-R`, `-d`, `-F`. Sizes are always human-readable, so
+`-h` is accepted and `--help` prints help.
 
 ## 🚀 Setup
 
@@ -76,16 +79,28 @@ eval "$(eyo init zsh)"      # bash: eyo init bash · fish: eyo init fish | sourc
 <details>
 <summary><b>Keys</b></summary>
 
-| Keys                  | Action                                         |
-| :-------------------- | :--------------------------------------------- |
-| `j` `k` · `h` `l`     | move · up, open                                |
-| `v`                   | next view                                      |
-| `/` · `.` `s` `S`     | filter · hidden, sort, reverse                 |
-| `Space` · `y` `x` `p` | mark · copy, cut, paste                        |
-| `r` `a` `d` `e`       | rename, create, trash, extract                 |
-| `E` `o` `c`           | edit, open with app, copy path                 |
-| `t` `^w` `1`…`9`      | new tab, close, jump                           |
-| `q` `Q`               | quit and cd, quit                              |
+yazi's keymap. Press `~` for all of them, and the first key of a chord (`g`, `c`, `,`, `m`) shows what can follow.
+
+| Keys                                 | Action                                                  |
+| :----------------------------------- | :------------------------------------------------------ |
+| `j` `k` · `h` `l` · `H` `L`          | move · up, open · back, forward                         |
+| `gg` `G` · `^u` `^d` · `^b` `^f`     | top, bottom · half page · full page                     |
+| `K` `J`                              | scroll the preview                                      |
+| `Space` `v` `V` `^a` `^r` `Esc`      | select, visual select, visual unselect, all, invert, cancel |
+| `y` `x` `p` `P` · `Y`                | yank, cut, paste, paste overwriting · cancel the yank   |
+| `-` `_` `^-`                         | symlink (absolute, relative), hardlink the yanked files |
+| `a` `r` `d` `D`                      | create, rename (several at once in `$EDITOR`), trash, delete |
+| `o` `O` `E` `e` `Tab`                | open with app, open with…, edit, extract, file info     |
+| `;` `:`                              | shell command, shell command and wait                   |
+| `f` · `/` `?` `n` `N`                | filter · find next, previous                            |
+| `s` `S` · `z` `Z`                    | search names, contents · jump to a frecent folder, fzf  |
+| `cc` `cd` `cf` `cn`                  | copy path, folder, name, name without extension         |
+| `,m` `,s` `,e` `,a` (capital: reversed) | sort by modified, size, extension, name              |
+| `mi` `ms` `mp` `mm` `mo` `mn`        | line mode: summary, size, permissions, modified, owner, none |
+| `gh` `gc` `gd` `gt` `g Space` `gf`   | go home, config, downloads, temp, type a path, follow a symlink |
+| `.` `\` `R` `^z`                     | hidden files, next view, reload, suspend                |
+| `t` `1`…`9` `[` `]` `{` `}` `^c`     | new tab, switch, previous, next, move, close            |
+| `q` `Q` · `~`                        | quit and cd, quit · help                                |
 
 **Full-screen pictures and PDFs:** `←` `→` next file · `j` `k` `Space` scroll · `J` `K` page · `+` `-` `w` `z` zoom ·
 `o` open in app · `q` back

@@ -21,7 +21,7 @@ mod viewer;
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> std::process::ExitCode {
-    let mut cli: cli::Cli = clap::Parser::parse();
+    let mut cli = cli::Cli::parse();
     let _spool = match stdin::take(&mut cli) {
         Ok(spool) => spool,
         Err(e) => {

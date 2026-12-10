@@ -231,7 +231,7 @@ fn text_box(entry: &Entry, width: usize) -> io::Result<Vec<String>> {
 }
 
 /// `pwn · users`, from /etc/passwd and /etc/group; the numbers if unknown.
-fn owner(uid: u32, gid: u32) -> String {
+pub fn owner(uid: u32, gid: u32) -> String {
     use std::collections::HashMap;
     use std::sync::LazyLock;
     fn names(file: &str) -> HashMap<u32, String> {
@@ -249,5 +249,13 @@ fn owner(uid: u32, gid: u32) -> String {
     static GROUPS: LazyLock<HashMap<u32, String>> = LazyLock::new(|| names("/etc/group"));
     let name =
         |map: &HashMap<u32, String>, id: u32| map.get(&id).cloned().unwrap_or(id.to_string());
+    if gid == u32::MAX {
+        return name(&USERS, uid);
+    }
     format!("{} · {}", name(&USERS, uid), name(&GROUPS, gid))
+}
+
+/// Just the user's name, for the list view's Owner column.
+pub fn user(uid: u32) -> String {
+    owner(uid, u32::MAX)
 }
