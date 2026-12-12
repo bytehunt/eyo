@@ -67,6 +67,7 @@ pub enum Action {
     PeekUp,
     PeekDown,
     Hidden,
+    Sidebar,
     View,
     /// Cycle the sort key (the toolbar's button).
     Sort,
@@ -295,6 +296,7 @@ pub static KEYMAP: &[Section] = &[
             b(&[&[ch(';')]], A::Shell { block: false }, "Run a shell command"),
             b(&[&[ch(':')]], A::Shell { block: true }, "Run a shell command and wait"),
             b(&[&[ch('.')]], A::Hidden, "Show or hide hidden files"),
+            b(&[&[ch('b')]], A::Sidebar, "Show or hide the sidebar"),
             b(&[&[ch('\\')]], A::View, "Next view"),
             b(&[&[ch('R')]], A::Reload, "Reload"),
             b(&[&[ctrl('z')]], A::Suspend, "Suspend to the shell"),
@@ -392,6 +394,11 @@ pub static KEYMAP: &[Section] = &[
 
 fn binds() -> impl Iterator<Item = &'static Bind> {
     KEYMAP.iter().flat_map(|s| s.binds)
+}
+
+/// The first keys bound to `action`, as menus show them beside it.
+pub fn hint(action: Action) -> Option<String> {
+    binds().find(|b| b.run == action).and_then(|b| b.keys.first()).map(|k| chord(k))
 }
 
 pub enum Lookup {

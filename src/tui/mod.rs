@@ -1,11 +1,14 @@
 mod clipboard;
 mod dnd;
+mod drag;
 mod draw;
 mod images;
 mod keys;
 mod line;
+mod menu;
 pub(crate) mod ops;
 mod preview;
+mod sidebar;
 mod state;
 mod tabs;
 
@@ -77,6 +80,18 @@ pub struct Ui {
     /// Popups drawn this frame (row, col, rows, cols), 1-based: thumbnails
     /// under them are held back, since pictures sit above text.
     cover: Vec<(u16, u16, u16, u16)>,
+    /// Whether the sidebar is wanted (it also needs a wide window), and what it lists.
+    sidebar: bool,
+    places: Option<Vec<sidebar::Section>>,
+    /// The right-click menu, while it is open.
+    menu: Option<menu::Menu>,
+    /// Files being dragged inside the window, and select mode's sweep from this entry.
+    drag: Option<drag::Drag>,
+    sweep: Option<usize>,
+    /// Where the left button went down, to tell a drag from a click.
+    press_at: Option<(u16, u16)>,
+    /// The entry under the pointer: it lights up.
+    hovered: Option<usize>,
 }
 
 /// The help screen: every key, filterable.
@@ -123,6 +138,13 @@ impl Ui {
             done_tx,
             done_rx,
             cover: Vec::new(),
+            sidebar: true,
+            places: None,
+            menu: None,
+            drag: None,
+            sweep: None,
+            press_at: None,
+            hovered: None,
         }
     }
 
@@ -168,6 +190,8 @@ pub enum Tap {
     Act(Action),
     /// Yes or No to the prompt on the status row.
     Answer(bool),
+    /// A row of the right-click menu.
+    Menu(usize),
 }
 
 impl Ui {
@@ -215,6 +239,8 @@ fn dragged(cmd: term::input::Dnd, state: &mut State, ui: &mut Ui) {
     // enough; what it carries is the item the press landed on.
     let index = if cmd.t == b'o' {
         ui.pressed = None;
+        // The terminal carries this drag itself, out of the window too.
+        (ui.drag, ui.sweep) = (None, None);
         ui.grabbed.take()
     } else {
         ui.entry_at(row, col, state.scroll, state.len())
@@ -432,6 +458,9 @@ pub fn run(
                             }
                             Input::Event(Event::Mouse(m)) => {
                                 redraw |= ui.point(m.row, m.column);
+                                let here = tabs.current();
+                                let hovered = ui.entry_at(m.row, m.column, here.scroll, here.len());
+                                redraw |= std::mem::replace(&mut ui.hovered, hovered) != hovered;
                                 mouse(m, &mut tabs, &mut ui, &mut screen)?
                             }
                             Input::Event(Event::Resize(..)) => {
@@ -515,6 +544,20 @@ fn mouse(
     screen: &mut Screen,
 ) -> io::Result<Option<bool>> {
     let (row, col) = (m.row, m.column);
+    // An open menu takes the next click: on a row it runs it, anywhere else it closes.
+    if ui.menu.is_some() {
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => match ui.button_at(row, col) {
+                Some(tap @ Tap::Menu(_)) => return tapped(tap, tabs.current(), ui, screen),
+                _ => ui.menu = None,
+            },
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                ui.menu = None;
+            }
+            _ => {}
+        }
+        return Ok(None);
+    }
     if let Some(help) = &mut ui.help {
         match m.kind {
             MouseEventKind::ScrollDown => help.scroll += 3,
@@ -552,26 +595,71 @@ fn mouse(
                 state.cd(target)?;
             }
         }
-        // In select mode a tap marks, as in a phone's Files app.
+        // Shift-click takes in everything from the cursor; Ctrl-click adds
+        // or drops one, as on a desktop.
+        (MouseEventKind::Down(MouseButton::Left), Some(i))
+            if m.modifiers.contains(event::KeyModifiers::SHIFT) =>
+        {
+            let from = state.cursor;
+            drag::sweep(state, from, i);
+        }
+        (MouseEventKind::Down(MouseButton::Left), Some(i))
+            if m.modifiers.contains(event::KeyModifiers::CONTROL) =>
+        {
+            state.cursor = i;
+            state.toggle_mark();
+        }
+        // In select mode a tap marks, as in a phone's Files app, and a drag
+        // sweeps over a range.
         (MouseEventKind::Down(MouseButton::Left), Some(i)) if ui.selecting => {
             state.cursor = i;
             state.toggle_mark();
+            ui.sweep = Some(i);
         }
         // Open on release, so pressing and moving drags the item instead.
         (MouseEventKind::Down(MouseButton::Left), Some(i)) => {
             ui.pressed = (i == state.cursor).then_some(i);
             ui.grabbed = Some(i);
+            ui.press_at = Some((row, col));
             state.cursor = i;
+        }
+        (MouseEventKind::Drag(MouseButton::Left), hit) => {
+            ui.pressed = None;
+            if let (Some(anchor), Some(to)) = (ui.sweep, hit) {
+                drag::sweep(state, anchor, to);
+            } else if let Some(drag) = &mut ui.drag {
+                let mut drag = std::mem::take(drag);
+                drag::follow(&mut drag, ui, state, &m);
+                ui.drag = Some(drag);
+            } else if let Some(g) = ui.grabbed
+                && ui.press_at.is_some_and(|at| at != (row, col))
+            {
+                ui.drag = drag::start(state, g, &m);
+                if let Some(mut drag) = ui.drag.take() {
+                    drag::follow(&mut drag, ui, state, &m);
+                    ui.drag = Some(drag);
+                }
+            }
         }
         (MouseEventKind::Drag(_) | MouseEventKind::Moved, _) => {
             ui.pressed = None;
             return Ok(None);
         }
+        (MouseEventKind::Up(MouseButton::Left), _) if ui.drag.is_some() || ui.sweep.is_some() => {
+            ui.sweep = None;
+            (ui.pressed, ui.grabbed, ui.press_at) = (None, None, None);
+            if let Some(result) = ui.drag.take().and_then(drag::finish) {
+                report(state, result);
+                refresh(state, ui, screen)?;
+            }
+            return Ok(None);
+        }
         (MouseEventKind::Up(MouseButton::Left), Some(i)) if ui.pressed.take() == Some(i) => {
+            ui.press_at = None;
             activate(state, ui, screen)?;
         }
         (MouseEventKind::Up(_), _) => {
-            ui.pressed = None;
+            (ui.pressed, ui.press_at) = (None, None);
             return Ok(None);
         }
         (MouseEventKind::Down(MouseButton::Middle), Some(i)) => {
@@ -585,9 +673,19 @@ fn mouse(
                 tabs.open(target)?;
             }
         }
+        // A right click opens the menu for what it landed on, or for the folder.
         (MouseEventKind::Down(MouseButton::Right), Some(i)) => {
             state.cursor = i;
-            state.toggle_mark();
+            // Like Finder: on the selection the menu acts on all of it,
+            // elsewhere just on what was clicked.
+            let on_selection = state.current().is_some_and(|e| state.marked.contains(&e.path));
+            if !on_selection {
+                state.marked.clear();
+            }
+            ui.menu = menu::Menu::for_entry(state, (row + 2, col + 2));
+        }
+        (MouseEventKind::Down(MouseButton::Right), None) => {
+            ui.menu = Some(menu::Menu::for_folder(state.hidden, (row + 2, col + 2)));
         }
         _ => return Ok(None),
     }
@@ -632,6 +730,11 @@ fn tapped(
         }
         Tap::Go(dir) => state.cd(dir)?,
         Tap::Act(action) => return act(action, state, ui, screen),
+        Tap::Menu(i) => {
+            if let Some(action) = ui.menu.take().and_then(|m| m.action(i)) {
+                return act(action, state, ui, screen);
+            }
+        }
         Tap::Answer(yes) => {
             if let Some(prompt) = state.prompt.take() {
                 let code = if yes { event::KeyCode::Char('y') } else { event::KeyCode::Esc };
@@ -697,6 +800,19 @@ fn handle(
 ) -> io::Result<Option<bool>> {
     let state = tabs.current();
     state.message = None;
+    if let Some(menu) = &mut ui.menu {
+        match keys::key(key).0 {
+            KeyCode::Up | KeyCode::Char('k') => menu.step(-1),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => menu.step(1),
+            KeyCode::Enter | KeyCode::Char('l') => {
+                if let Some(i) = menu.pick {
+                    return tapped(Tap::Menu(i), state, ui, screen);
+                }
+            }
+            _ => ui.menu = None,
+        }
+        return Ok(None);
+    }
     if let Some(prompt) = state.prompt.take() {
         prompted(prompt, key, state, ui, screen)?;
         return Ok(None);
@@ -863,6 +979,12 @@ fn act(
         }
         Action::OpenWith if state.current().is_some() => {
             state.prompt = Some(Prompt::OpenWith(Line::default()));
+        }
+        Action::Sidebar => {
+            ui.sidebar = !ui.sidebar;
+            if ui.sidebar && !sidebar::shown(ui) {
+                state.message = Some("The sidebar needs a wider window".into());
+            }
         }
         Action::Hidden => {
             state.hidden = !state.hidden;
@@ -1212,7 +1334,7 @@ fn answered(
     let edit = keys::edit(key);
     let yes = matches!(edit, Some(Edit::Insert('y' | 'Y')));
     match prompt {
-        Prompt::Trash if yes => {
+        Prompt::Trash if yes || edit == Some(Edit::Submit) => {
             let targets = state.targets();
             let n = targets.len();
             report(

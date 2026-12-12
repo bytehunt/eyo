@@ -72,7 +72,8 @@ eval "$(eyo init zsh)"      # bash: eyo init bash · fish: eyo init fish | sourc
 - **Pictures, PDFs and videos full screen**, inside the terminal: flip through photos, scroll PDFs like a web page, play videos with sound and a seek bar (needs ffmpeg).
 - **Archives are folders**: browse a zip or tarball with thumbnails, `e` to extract.
 - **Drag and drop**, even over SSH: drag a file from a server onto your desktop or an AI chat.
-- **Mouse everywhere**: every button lights up under the pointer, and the pickers take clicks and the wheel.
+- **Like a desktop app**: a sidebar of favourite folders, drives and recent places; a right-click menu on every file; dialogs with real buttons.
+- **Mouse everywhere**: drag files onto a folder or the sidebar to move them (Ctrl or Alt copies), Shift-click and Ctrl-click to select, rows light up under the pointer.
 - **Tabs**, a clipboard shared between sessions, touch-friendly on phones.
 - **Phones**: a thumb-sized dock, one-column views and tap-to-select.
 
@@ -98,14 +99,14 @@ yazi's keymap. Press `~` for all of them, and the first key of a chord (`g`, `c`
 | `,m` `,s` `,e` `,a` (capital: reversed) | sort by modified, size, extension, name              |
 | `mi` `ms` `mp` `mm` `mo` `mn`        | line mode: summary, size, permissions, modified, owner, none |
 | `gh` `gc` `gd` `gt` `g Space` `gf`   | go home, config, downloads, temp, type a path, follow a symlink |
-| `.` `\` `R` `^z`                     | hidden files, next view, reload, suspend                |
+| `.` `\` `b` `R` `^z`                 | hidden files, next view, sidebar, reload, suspend       |
 | `t` `1`…`9` `[` `]` `{` `}` `^c`     | new tab, switch, previous, next, move, close            |
 | `q` `Q` · `~`                        | quit and cd, quit · help                                |
 
-**Full-screen pictures and PDFs:** `←` `→` next file · `j` `k` `Space` scroll · `J` `K` page · `+` `-` `w` `z` zoom ·
+**Full-screen pictures and PDFs:** `←` `→` next file · `s` slideshow · `j` `k` `Space` scroll · `J` `K` page · `+` `-` `w` `z` zoom ·
 `o` open in app · `q` back
 
-**Videos:** `Space` play or pause · `←` `→` 5 s · `↑` `↓` 30 s · `0`…`9` jump · `m` sound · click the bar to seek
+**Videos:** `Space` play or pause · `←` `→` 5 s · `↑` `↓` 30 s · `0`…`9` jump · `m` sound · `+` `-` volume · `<` `>` speed · click the bar to seek
 
 </details>
 

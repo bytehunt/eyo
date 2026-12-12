@@ -58,6 +58,7 @@ fn execute(cli: &Cli) -> io::Result<bool> {
                 },
                 None => PathBuf::from("."),
             };
+            icons_for(display, tty);
             let ctx = context(display, tty, false, *all);
             tui::run(&start, &ctx, cwd_file.as_deref(), resume)?;
             Ok(true)

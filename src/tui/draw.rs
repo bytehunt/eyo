@@ -8,7 +8,7 @@ use super::keys::{self, Action, Linemode};
 use super::preview;
 use super::state::{Clip, Pane, Prompt, State};
 use super::tabs::Tabs;
-use super::{Hit, Tap, Ui, clipboard};
+use super::{Hit, Tap, Ui, clipboard, sidebar};
 use crate::fs::{Entry, SortKey};
 use crate::ui::button::{self, Look};
 use crate::ui::{ansi, fmt};
@@ -72,11 +72,19 @@ pub fn frame<'s>(
     ui.previews.begin();
     let state = tabs.current();
     toolbar(out, state, ui, w)?;
+    // Finder's sidebar on the left when the window is wide; the files get the rest.
+    let area = if dock == 0 && sidebar::shown(ui) {
+        sidebar::draw(out, ui, &state.dir, (top, body))?;
+        (sidebar::WIDTH + 2, w - sidebar::WIDTH - 1)
+    } else {
+        (1, w)
+    };
+    let view = (area, top, body);
     match state.pane {
-        Pane::Icons => grid(out, state, ui, ctx, scope, top, body, &mut placements)?,
-        Pane::List => table(out, state, ui, ctx, scope, top, body, &mut placements)?,
-        Pane::Columns => columns(out, state, ui, ctx, scope, top, body, &mut placements)?,
-        Pane::Gallery => gallery(out, state, ui, ctx, scope, top, body, &mut placements)?,
+        Pane::Icons => grid(out, state, ui, ctx, scope, view, &mut placements)?,
+        Pane::List => table(out, state, ui, ctx, scope, view, &mut placements)?,
+        Pane::Columns => columns(out, state, ui, ctx, scope, view, &mut placements)?,
+        Pane::Gallery => gallery(out, state, ui, ctx, scope, view, &mut placements)?,
     }
     bottom(out, state, ui, w, h - foot)?;
     if dock > 0 {
@@ -89,6 +97,9 @@ pub fn frame<'s>(
     input(out, state, ui, w, top)?;
     which_key(out, ui, w, (top, body))?;
     help(out, ui, w, h)?;
+    super::menu::dialog(out, state, ui)?;
+    super::menu::draw(out, ui)?;
+    super::drag::badge(out, ui)?;
     let cover = &ui.cover;
     placements.retain(|p| {
         !cover.iter().any(|&(row, col, rows, cols)| {
@@ -126,11 +137,18 @@ fn toolbar(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16) -> io::Resu
         return path(out, state, ui, (2, w.saturating_sub(1)));
     }
     let mut col = 1;
+    // The sidebar switch, lit while it shows, where Finder keeps it.
+    if w >= sidebar::MIN_COLS {
+        let look = if ui.sidebar { Look::On } else { Look::Quiet };
+        col += button(out, ui, (BAR, col), " ☰ ", look, Tap::Act(Action::Sidebar))? + 1;
+    }
     for (label, back) in [(" ‹ ", true), (" › ", false)] {
         let look = if state.can_go(back) { Look::Quiet } else { Look::Off };
         let tap = if back { Tap::Back } else { Tap::Forward };
         col += button(out, ui, (BAR, col), label, look, tap)?;
     }
+    let up = if state.dir.parent().is_some() { Look::Quiet } else { Look::Off };
+    col += button(out, ui, (BAR, col), " ↑ ", up, Tap::Act(Action::Parent))?;
 
     // The right-hand cluster, measured first so the path gets what is left.
     // The views are one filled bar, like Finder's segmented control, with
@@ -156,6 +174,8 @@ fn toolbar(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16) -> io::Resu
     };
     let (sort, search) =
         if roomy { (format!(" ⇅ {sort} "), " ⌕ Search ") } else { (" ⇅ ".into(), " ⌕ ") };
+    let new = if roomy { " ＋ New " } else { " ＋ " };
+    right.push((new.into(), Look::Quiet, Tap::Act(Action::Create), 1));
     right.push((sort, Look::Quiet, Tap::Act(Action::Sort), 1));
     right.push((search.into(), Look::Quiet, Tap::Act(Action::Filter), 1));
     let (select, look) =
@@ -360,10 +380,19 @@ fn entry_row<'s>(
     right: &str,
     placements: &mut Vec<Placement>,
 ) -> io::Result<()> {
-    // A folder under a drag that would receive the drop lights up.
-    let target = ui.dnd.hover.as_ref() == Some(&entry.path);
+    // A folder under a drag that would receive the drop lights up, and so,
+    // more softly, does the row under the pointer.
+    let target = ui.dnd.hover.as_ref() == Some(&entry.path)
+        || ui.drag.as_ref().and_then(|d| d.over.as_ref()) == Some(&entry.path);
     let selection = ansi::selection();
-    let bg = if i == state.cursor || target { selection.as_str() } else { bg };
+    let hover = hover_bg();
+    let bg = if i == state.cursor || target {
+        selection.as_str()
+    } else if ui.hovered == Some(i) && ui.drag.is_none() {
+        hover.as_str()
+    } else {
+        bg
+    };
     let mark = if target {
         format!("{}{}⇣", ansi::BOLD, ansi::accent())
     } else if state.is_marked(i, &entry.path) {
@@ -399,25 +428,24 @@ fn columns<'s>(
     ui: &mut Ui,
     ctx: &'s Ctx,
     scope: &rayon::Scope<'s>,
-    top: u16,
-    body: u16,
+    ((x0, w), top, body): ((u16, u16), u16, u16),
     placements: &mut Vec<Placement>,
 ) -> io::Result<()> {
-    let w = ui.geo.cols;
+    let right = x0 + w; // one past the last column
     let at_root = state.archives.last().is_some_and(|(_, root)| *root == state.dir);
     let parent = state.dir.parent().filter(|_| w >= 100 && !at_root).map(PathBuf::from);
-    let mut x = 1;
+    let mut x = x0;
     if let Some(parent) = parent {
         let pw = (w * 18 / 100).clamp(16, 28);
-        parent_column(out, state, ui, (ctx, scope), &parent, (top, body, pw), placements)?;
-        x = pw + 2;
+        parent_column(out, state, ui, (ctx, scope), &parent, (x0, top, body, pw), placements)?;
+        x = x0 + pw + 1;
     }
     let preview_shown = w >= NARROW;
     let width = if preview_shown {
-        let share = if x > 1 { u32::from(w) * 30 / 100 } else { u32::from(w) * 38 / 100 };
-        (share as u16).clamp(28, 64).min(w - x)
+        let share = if x > x0 { u32::from(w) * 30 / 100 } else { u32::from(w) * 38 / 100 };
+        (share as u16).clamp(28, 64).min(right - x - 1)
     } else {
-        w - x + 1
+        right - x
     };
     ui.layout = Hit::List { left: x - 1, width, top: top - 1, height: body };
     state.follow(state.cursor, body.into());
@@ -439,7 +467,7 @@ fn columns<'s>(
         write!(out, "\x1b[{row};{sep}H{}│{}", ansi::DIM, ansi::RESET)?;
     }
     let px = sep + 2;
-    preview(out, state, ui, ctx, scope, (px, top, w.saturating_sub(px), body), placements)
+    preview(out, state, ui, ctx, scope, (px, top, right.saturating_sub(px + 1), body), placements)
 }
 
 /// The folder we came from, with this one highlighted; its folders are taps.
@@ -449,7 +477,7 @@ fn parent_column<'s>(
     ui: &mut Ui,
     (ctx, scope): (&'s Ctx, &rayon::Scope<'s>),
     parent: &std::path::Path,
-    (top, body, width): (u16, u16, u16),
+    (x0, top, body, width): (u16, u16, u16, u16),
     placements: &mut Vec<Placement>,
 ) -> io::Result<()> {
     let fresh =
@@ -481,18 +509,18 @@ fn parent_column<'s>(
         let chevron = if is_dir { "›" } else { " " };
         write!(
             out,
-            "\x1b[{row};1H{bg}    {style}{name}{reset}{bg}{:pad$}{subtle}{chevron}{reset}{bg} {reset}",
+            "\x1b[{row};{x0}H{bg}    {style}{name}{reset}{bg}{:pad$}{subtle}{chevron}{reset}{bg} {reset}",
             ""
         )?;
         if let Some(key) = ui.images.want(scope, &ctx.thumbs, entry, ui.geo.px(2, 1)) {
-            placements.push(Placement { key, row, col: 2, cols: 2, rows: 1 });
+            placements.push(Placement { key, row, col: x0 + 1, cols: 2, rows: 1 });
         }
         if is_dir {
-            ui.buttons.push((row - 1, 0, width, Tap::Go(entry.path.clone())));
+            ui.buttons.push((row - 1, x0 - 1, x0 - 1 + width, Tap::Go(entry.path.clone())));
         }
     }
     for row in top..top + body {
-        write!(out, "\x1b[{row};{}H{}│{}", width + 1, ansi::DIM, ansi::RESET)?;
+        write!(out, "\x1b[{row};{}H{}│{}", x0 + width, ansi::DIM, ansi::RESET)?;
     }
     ui.parent = Some((parent.to_path_buf(), state.hidden, entries));
     Ok(())
@@ -507,14 +535,12 @@ fn table<'s>(
     ui: &mut Ui,
     ctx: &'s Ctx,
     scope: &rayon::Scope<'s>,
-    top: u16,
-    body: u16,
+    ((x0, w), top, body): ((u16, u16), u16, u16),
     placements: &mut Vec<Placement>,
 ) -> io::Result<()> {
     const DATE: usize = 20;
     const SIZE: usize = 11;
     const KIND: usize = 18;
-    let w = ui.geo.cols;
     let (show_date, show_kind) = (w >= NARROW, w >= 90);
     let (bold, subtle, accent, reset) = (ansi::BOLD, ansi::subtle(), ansi::accent(), ansi::RESET);
 
@@ -527,7 +553,7 @@ fn table<'s>(
         (text, style)
     };
     let mut columns = Vec::new();
-    let mut x = w.saturating_sub(1);
+    let mut x = x0 - 1 + w.saturating_sub(1);
     if show_kind {
         x -= KIND as u16;
         columns.push((x, KIND, SortKey::Ext, "Kind"));
@@ -538,8 +564,8 @@ fn table<'s>(
         x -= DATE as u16;
         columns.push((x, DATE, SortKey::Time, "Date Modified"));
     }
-    let name_w = x.saturating_sub(1);
-    columns.push((1, usize::from(name_w), SortKey::Name, "Name"));
+    let name_w = x.saturating_sub(x0);
+    columns.push((x0, usize::from(name_w), SortKey::Name, "Name"));
     for &(cx, cw, key, name) in &columns {
         let (text, style) = title(key, name);
         let (label, col) = if key == SortKey::Size {
@@ -562,7 +588,7 @@ fn table<'s>(
     }
 
     let rows = body.saturating_sub(1);
-    ui.layout = Hit::List { left: 0, width: w, top, height: rows };
+    ui.layout = Hit::List { left: x0 - 1, width: w, top, height: rows };
     state.follow(state.cursor, rows.into());
     let stripe = ansi::stripe().unwrap_or_default();
     let state = &*state;
@@ -584,10 +610,21 @@ fn table<'s>(
         }
         right += reset;
         let bg = if (i - state.scroll) % 2 == 1 { stripe.as_str() } else { "" };
-        entry_row(out, state, ui, ctx, scope, (entry, i), (row, 1, w - 1), bg, &right, placements)?;
+        entry_row(
+            out,
+            state,
+            ui,
+            ctx,
+            scope,
+            (entry, i),
+            (row, x0, w - 1),
+            bg,
+            &right,
+            placements,
+        )?;
     }
     if ui.dnd.hover.as_deref() == Some(state.dir.as_path()) {
-        drop_card(out, state, (1, w), (top + 1, rows))?;
+        drop_card(out, state, (x0, w), (top + 1, rows))?;
     }
     Ok(())
 }
@@ -601,11 +638,9 @@ fn gallery<'s>(
     ui: &mut Ui,
     ctx: &'s Ctx,
     scope: &rayon::Scope<'s>,
-    top: u16,
-    body: u16,
+    ((x0, w), top, body): ((u16, u16), u16, u16),
     placements: &mut Vec<Placement>,
 ) -> io::Result<()> {
-    let w = ui.geo.cols;
     let tile: u16 = if w >= 80 { 12 } else { 9 };
     let pitch = tile + 1;
     let img_rows = ui.geo.rows_for(tile, 0.75).clamp(2, if body >= 24 { 5 } else { 3 });
@@ -614,7 +649,7 @@ fn gallery<'s>(
     let count = usize::from(w.saturating_sub(1) / pitch).clamp(1, len.max(1));
     let first = state.cursor.saturating_sub(count / 2).min(len.saturating_sub(count));
     let strip_top = top + body.saturating_sub(strip_h);
-    let left = (w + 1).saturating_sub(count as u16 * pitch) / 2 + 1;
+    let left = x0 - 1 + (w + 1).saturating_sub(count as u16 * pitch) / 2 + 1;
     ui.layout =
         Hit::Strip { top: strip_top - 1, left: left - 1, tile, pitch, rows: strip_h, first, count };
     state.scroll = first;
@@ -646,12 +681,16 @@ fn gallery<'s>(
     }
     if state.current().is_none() {
         let y = top + body / 3;
-        return write!(out, "\x1b[{y};{}H{subtle}empty folder{reset}", w.saturating_sub(12) / 2);
+        return write!(
+            out,
+            "\x1b[{y};{}H{subtle}empty folder{reset}",
+            x0 + w.saturating_sub(12) / 2
+        );
     }
     let height = strip_top.saturating_sub(top + 1);
     // Details read best at a book's width, centred, however wide the window.
     let width = w.saturating_sub(4).min(80);
-    let x = (w - width) / 2 + 1;
+    let x = x0 + (w - width) / 2;
     preview(out, state, ui, ctx, scope, (x, top, width, height), placements)
 }
 
@@ -694,8 +733,7 @@ fn grid<'s>(
     ui: &mut Ui,
     ctx: &'s Ctx,
     scope: &rayon::Scope<'s>,
-    top: u16,
-    body: u16,
+    ((x0, w), top, body): ((u16, u16), u16, u16),
     placements: &mut Vec<Placement>,
 ) -> io::Result<()> {
     let geo = ui.geo;
@@ -703,12 +741,12 @@ fn grid<'s>(
     let (tile, gap) = if geo.cols < NARROW { (10, 2) } else { (TILE, GAP) };
     let img_rows = geo.rows_for(tile, 0.82).max(2);
     let tile_h = img_rows + 3;
-    let per_row = usize::from(((geo.cols.saturating_sub(2) + gap) / (tile + gap)).max(1));
+    let per_row = usize::from(((w.saturating_sub(2) + gap) / (tile + gap)).max(1));
     let visible_rows = usize::from((body / tile_h).max(1));
     ui.per_row = per_row;
     ui.layout = Hit::Grid {
         top: top - 1,
-        left: 2,
+        left: x0 + 1,
         tile,
         pitch: tile + gap,
         tile_h,
@@ -723,7 +761,7 @@ fn grid<'s>(
     for (i, entry) in state.entries().enumerate().skip(first).take(visible_rows * per_row) {
         let slot = i - first;
         let row = top + (slot / per_row) as u16 * tile_h;
-        let col = 3 + (slot % per_row) as u16 * (tile + gap);
+        let col = x0 + 2 + (slot % per_row) as u16 * (tile + gap);
         if let Some(key) = ui.images.want(scope, &ctx.thumbs, entry, px) {
             placements.push(Placement { key, row, col, cols: tile, rows: img_rows });
         }
@@ -733,7 +771,15 @@ fn grid<'s>(
         let label = fmt::ellipsize(&label, tile.into());
         let pad = usize::from(tile).saturating_sub(label.width());
         let (lpad, rpad) = (pad / 2, pad - pad / 2);
-        let bg = if i == state.cursor { selection.as_str() } else { "" };
+        let target = ui.drag.as_ref().and_then(|d| d.over.as_ref()) == Some(&entry.path);
+        let hover = hover_bg();
+        let bg = if i == state.cursor || target {
+            selection.as_str()
+        } else if ui.hovered == Some(i) {
+            hover.as_str()
+        } else {
+            ""
+        };
         write!(
             out,
             "\x1b[{};{col}H{bg}{:lpad$}{}{label}{}{bg}{:rpad$}{}",
@@ -881,21 +927,9 @@ fn bottom(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16, h: u16) -> i
             let mark = if *back { '?' } else { '/' };
             return write!(out, "{accent}{mark}{reset}{}", line.draw(room));
         }
-        Some(Prompt::Trash) => {
-            let n = state.targets().len();
-            let question = format!("Move {} to the Trash?", fmt::count(n, "item"));
-            return confirm(out, ui, h, &question, Look::On);
-        }
-        Some(Prompt::Delete) => {
-            let n = state.targets().len();
-            let question =
-                format!("Delete {} for good? This can't be undone.", fmt::count(n, "item"));
-            return confirm(out, ui, h, &question, Look::Danger);
-        }
-        Some(Prompt::Drop(paths)) => {
-            let n = paths.len();
-            let question = format!("Copy {} dropped here?", fmt::count(n, "item"));
-            return confirm(out, ui, h, &question, Look::On);
+        // The questions are asked in a dialog over the view.
+        Some(Prompt::Trash | Prompt::Delete | Prompt::Drop(_)) => {
+            return write!(out, "{subtle}y to go ahead · Esc to cancel{reset}");
         }
         _ => {}
     }
@@ -963,21 +997,6 @@ fn bottom(out: &mut impl Write, state: &State, ui: &mut Ui, w: u16, h: u16) -> i
     Ok(())
 }
 
-/// A yes/no question with tappable answers; y and n still work.
-fn confirm(
-    out: &mut impl Write,
-    ui: &mut Ui,
-    h: u16,
-    question: &str,
-    look: Look,
-) -> io::Result<()> {
-    write!(out, "{}{question}{}", ansi::accent(), ansi::RESET)?;
-    let x = 2 + question.width() as u16 + 2;
-    let yes = button(out, ui, (h, x), " Yes (y) ", look, Tap::Answer(true))?;
-    button(out, ui, (h, x + yes + 1), " No ", Look::Plain, Tap::Answer(false))?;
-    Ok(())
-}
-
 /// What the Columns view shows right of each name (yazi's line mode).
 fn line_info(ui: &mut Ui, state: &State, entry: &Entry) -> String {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1004,7 +1023,7 @@ fn line_info(ui: &mut Ui, state: &State, entry: &Entry) -> String {
 /// colour over the terminal's own background, `title` set into the top edge
 /// and `footer` into the bottom. `(x, y)` is its top-left cell and
 /// `(width, height)` include the border.
-fn panel(
+pub(super) fn panel(
     out: &mut impl Write,
     ui: &mut Ui,
     (x, y, width, height): (u16, u16, u16, u16),
@@ -1329,6 +1348,11 @@ fn clip(text: &str, max: usize) -> String {
     out.push('…');
     out.push_str(ansi::RESET);
     out
+}
+
+/// The row or tile under the pointer: the background nudged towards the accent.
+fn hover_bg() -> String {
+    ansi::tint(crate::ui::theme::get().blue, 0.1)
 }
 
 /// Where the file under the cursor is drawn: its last row, first column and
