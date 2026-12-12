@@ -12,9 +12,10 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 
+use crate::term::input::{Input, Reader};
 use crate::term::{Geometry, Screen, kitty};
 use crate::ui::button::{self, Look};
 use crate::ui::fmt;
@@ -147,11 +148,17 @@ impl Drop for Decoder {
 struct Audio(Option<Child>);
 
 impl Audio {
-    fn start(&mut self, path: &Path, at: f64) {
+    fn start(&mut self, path: &Path, at: f64, volume: u8, speed: f64) {
         self.stop();
         let Some(tool) = FFPLAY.as_ref() else { return };
-        self.0 = Command::new(tool)
-            .args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", &format!("{at:.3}")])
+        let mut cmd = Command::new(tool);
+        cmd.args(["-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", &format!("{at:.3}")])
+            .args(["-volume", &volume.to_string()]);
+        // Faster or slower, at the same pitch.
+        if speed != 1.0 {
+            cmd.args(["-af", &format!("atempo={speed}")]);
+        }
+        self.0 = cmd
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -174,6 +181,10 @@ enum Act {
     Skip(f64),
     Seek(f64),
     Mute,
+    /// Louder or quieter, in percent.
+    Volume(i8),
+    /// The next speed up (or down).
+    Speed(bool),
     Close,
 }
 
@@ -202,7 +213,7 @@ fn layout(geo: Geometry, p: Probe, medium: Medium) -> Layout {
     let (dw, dh) = ((p.w as f64 * scale).max(2.0), (p.h as f64 * scale).max(2.0));
     // Decode no bigger than shown, and smaller over the tty, where every
     // byte crosses the connection.
-    let cap = if medium == Medium::File { 1280.0 } else { 640.0 };
+    let cap = if medium == Medium::File { 960.0 } else { 640.0 };
     let shrink = (cap / dw).min(1.0);
     let even = |v: f64| ((v * shrink) as u32 / 2 * 2).max(2);
     let frame = (even(dw), even(dh));
@@ -225,11 +236,21 @@ struct Player<'a> {
     pending: Option<Vec<u8>>,
     audio: Audio,
     muted: bool,
+    volume: u8,
+    /// How fast it plays: 1 is normal.
+    speed: f64,
+    /// The last key or pointer move: while playing, the controls hide after a while.
+    active: Instant,
     /// The position at `since`, and whether the clock runs.
     base: f64,
     since: Instant,
     paused: bool,
     ended: bool,
+    /// Frames shown and dropped since `window`: when the terminal can't keep
+    /// up, the frame rate comes down so playback stays smooth.
+    drawn: u32,
+    dropped: u32,
+    window: Instant,
     /// Which of the two image ids is on screen.
     shown: Option<u32>,
     hover: Option<(u16, u16)>,
@@ -242,7 +263,7 @@ impl<'a> Player<'a> {
     fn new(path: &'a Path, probe: Probe, medium: Medium) -> Self {
         let geo = Geometry::detect();
         // Over the tty, fewer frames: each one is bytes on the wire.
-        let fps = probe.fps.min(if medium == Medium::File { 30.0 } else { 15.0 });
+        let fps = probe.fps.min(if medium == Medium::File { 24.0 } else { 15.0 });
         Self {
             path,
             probe,
@@ -254,10 +275,16 @@ impl<'a> Player<'a> {
             pending: None,
             audio: Audio::default(),
             muted: medium != Medium::File,
+            volume: 100,
+            speed: 1.0,
+            active: Instant::now(),
             base: 0.0,
             since: Instant::now(),
             paused: false,
             ended: false,
+            drawn: 0,
+            dropped: 0,
+            window: Instant::now(),
             shown: None,
             hover: None,
             buttons: Vec::new(),
@@ -265,9 +292,21 @@ impl<'a> Player<'a> {
     }
 
     fn pos(&self) -> f64 {
-        let at =
-            if self.paused { self.base } else { self.base + self.since.elapsed().as_secs_f64() };
+        let at = if self.paused {
+            self.base
+        } else {
+            self.base + self.since.elapsed().as_secs_f64() * self.speed
+        };
         if self.probe.duration > 0.0 { at.min(self.probe.duration) } else { at }
+    }
+
+    /// The sound from `at`, unless paused or muted.
+    fn sound(&mut self, at: f64) {
+        if self.paused || self.muted {
+            self.audio.stop();
+        } else {
+            self.audio.start(self.path, at, self.volume, self.speed);
+        }
     }
 
     /// Start (again) from `at`: a new decoder, the sound from there too.
@@ -277,11 +316,7 @@ impl<'a> Player<'a> {
         self.decoder = Some(Decoder::spawn(self.path, at, self.layout.frame, self.fps)?);
         self.pending = None;
         (self.base, self.since, self.ended) = (at, Instant::now(), false);
-        if self.paused || self.muted {
-            self.audio.stop();
-        } else {
-            self.audio.start(self.path, at);
-        }
+        self.sound(at);
         Ok(())
     }
 
@@ -295,15 +330,12 @@ impl<'a> Player<'a> {
         // Paused, the decoder simply blocks on its full pipe; the clock
         // and the sound pick up from here.
         (self.base, self.since) = (at, Instant::now());
-        if self.paused || self.muted {
-            self.audio.stop();
-        } else {
-            self.audio.start(self.path, at);
-        }
+        self.sound(at);
         Ok(())
     }
 
     fn run(&mut self, screen: &mut Screen) -> io::Result<()> {
+        let mut input = Reader::new();
         self.seek(0.0)?;
         let mut chrome = Instant::now() - Duration::from_secs(1);
         let mut dirty = true;
@@ -318,16 +350,19 @@ impl<'a> Player<'a> {
             } else {
                 self.frame(&mut screen.out)?
             };
-            if !event::poll(wait)? {
+            if !input.poll(wait)? {
                 continue;
             }
-            let act = match event::read()? {
+            let Input::Event(event) = input.read()? else { continue };
+            if matches!(event, Event::Key(_) | Event::Mouse(_)) {
+                dirty |= self.hidden();
+                self.active = Instant::now();
+            }
+            let act = match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => key_act(key),
                 Event::Mouse(m) => self.mouse(m, &mut dirty),
                 Event::Resize(..) => {
-                    while event::poll(Duration::from_millis(40))?
-                        && matches!(event::read()?, Event::Resize(..))
-                    {}
+                    input.settle_resize(Duration::from_millis(40))?;
                     self.geo = Geometry::detect();
                     self.layout = layout(self.geo, self.probe, self.medium);
                     kitty::free(&mut screen.out)?;
@@ -353,11 +388,22 @@ impl<'a> Player<'a> {
                 Act::Mute => {
                     self.muted = !self.muted;
                     let at = self.pos();
-                    if self.muted || self.paused {
-                        self.audio.stop();
-                    } else {
-                        self.audio.start(self.path, at);
-                    }
+                    self.sound(at);
+                }
+                Act::Volume(by) => {
+                    self.volume = self.volume.saturating_add_signed(by).min(100);
+                    self.muted = self.volume == 0;
+                    let at = self.pos();
+                    self.sound(at);
+                }
+                Act::Speed(faster) => {
+                    const SPEEDS: [f64; 5] = [0.5, 1.0, 1.25, 1.5, 2.0];
+                    let now = SPEEDS.iter().position(|&s| s == self.speed).unwrap_or(1);
+                    let next =
+                        if faster { (now + 1) % SPEEDS.len() } else { now.saturating_sub(1) };
+                    let at = self.pos();
+                    (self.base, self.since, self.speed) = (at, Instant::now(), SPEEDS[next]);
+                    self.sound(at);
                 }
             }
         }
@@ -366,6 +412,7 @@ impl<'a> Player<'a> {
     /// Show the frame that is due, if any; how long until the next one.
     fn frame(&mut self, out: &mut impl Write) -> io::Result<Duration> {
         let now = self.pos();
+        self.adapt()?;
         let Some(dec) = self.decoder.as_mut() else { return Ok(Duration::from_millis(100)) };
         let step = 1.0 / dec.fps;
         loop {
@@ -390,6 +437,7 @@ impl<'a> Player<'a> {
             dec.next += 1;
             // Late by more than a frame: skip it to catch up.
             if t < now - step * 1.5 {
+                self.dropped += 1;
                 continue;
             }
             let id = if self.shown == Some(IDS[0]) { IDS[1] } else { IDS[0] };
@@ -400,81 +448,134 @@ impl<'a> Player<'a> {
             if let Some(old) = self.shown.replace(id) {
                 kitty::delete(out, old)?;
             }
+            self.drawn += 1;
             out.write_all(b"\x1b[?2026l")?;
             out.flush()?;
             return Ok(Duration::ZERO);
         }
     }
 
-    /// The title, the seek bar, the buttons and the time.
+    /// Every two seconds: if more frames were dropped than shown, decode
+    /// fewer from here on (the sound plays on undisturbed).
+    fn adapt(&mut self) -> io::Result<()> {
+        if self.window.elapsed() < Duration::from_secs(2) {
+            return Ok(());
+        }
+        let behind = self.dropped > self.drawn && self.fps > 10.0;
+        (self.drawn, self.dropped, self.window) = (0, 0, Instant::now());
+        if behind {
+            self.fps = (self.fps * 0.7).max(10.0);
+            let at = self.pos();
+            self.decoder = Some(Decoder::spawn(self.path, at, self.layout.frame, self.fps)?);
+            self.pending = None;
+        }
+        Ok(())
+    }
+
+    /// While it plays untouched for a few seconds, the controls step aside,
+    /// as in a browser; any key or pointer move brings them back.
+    fn hidden(&self) -> bool {
+        !self.paused && !self.ended && self.active.elapsed() >= Duration::from_secs(3)
+    }
+
+    /// The title, the seek bar (with the time under the pointer above it),
+    /// the buttons and the time.
     fn chrome(&mut self, out: &mut impl Write) -> io::Result<()> {
         let t = theme::get();
         let (bold, subtle, reset) = (ansi::BOLD, ansi::subtle(), ansi::RESET);
         let l = self.layout;
         let cols = usize::from(self.geo.cols);
-        let name =
-            self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let size = format!("{}×{}", self.probe.w, self.probe.h);
-        let title = fmt::ellipsize(&name, cols.saturating_sub(size.len() + 8));
-        let tw = fmt::visible_width(&title) + 3 + size.len();
+        let hidden = self.hidden();
         out.write_all(b"\x1b[?2026h")?;
-        write!(
-            out,
-            "\x1b[2;1H\x1b[2K\x1b[2;{}H{bold}{title}{reset}{subtle} · {size}{reset}",
-            cols.saturating_sub(tw) / 2 + 1
-        )?;
+        write!(out, "\x1b[2;1H\x1b[2K")?;
+        if !hidden {
+            let name =
+                self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let size = format!("{}×{}", self.probe.w, self.probe.h);
+            let title = fmt::ellipsize(&name, cols.saturating_sub(size.len() + 8));
+            let tw = fmt::visible_width(&title) + 3 + size.len();
+            write!(
+                out,
+                "\x1b[2;{}H{bold}{title}{reset}{subtle} · {size}{reset}",
+                cols.saturating_sub(tw) / 2 + 1
+            )?;
+        }
 
         // The seek bar: played in the accent colour, a knob where we are.
         let (row, from, to) = l.bar;
         let width = usize::from(to.saturating_sub(from)) + 1;
         let pos = self.pos();
-        let f = if self.probe.duration > 0.0 {
-            (pos / self.probe.duration).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let duration = self.probe.duration;
+        let f = if duration > 0.0 { (pos / duration).clamp(0.0, 1.0) } else { 0.0 };
         let done = ((width as f64 * f).round() as usize).min(width.saturating_sub(1));
         let hot = button::over(self.hover, row, from, to + 1);
-        let (line, knob) = if hot { ("━", "●") } else { ("─", "●") };
+        let line = if hot { "━" } else { "─" };
+        let played = if hidden { subtle.clone() } else { ansi::accent() };
         write!(
             out,
-            "\x1b[{row};1H\x1b[2K\x1b[{row};{from}H{}{}{}{knob}{reset}{subtle}{}{reset}",
-            ansi::accent(),
+            "\x1b[{row};1H\x1b[2K\x1b[{row};{from}H{played}{}{}●{reset}{subtle}{}{reset}",
             line.repeat(done),
             ansi::fg(t.blue),
             line.repeat(width.saturating_sub(done + 1)),
         )?;
+        // Over the bar, the time the pointer points at, in a little pill.
+        let tip = row - 1;
+        write!(out, "\x1b[{tip};1H\x1b[2K")?;
+        if let Some((_, col)) = self.hover.filter(|_| hot && !hidden && duration > 0.0) {
+            let at = f64::from(col.saturating_sub(from)) / f64::from((to - from).max(1));
+            let label = format!(" {} ", clock(at.clamp(0.0, 1.0) * duration));
+            let half = label.len() as u16 / 2;
+            let x = col.saturating_sub(half).clamp(from, to.saturating_sub(label.len() as u16));
+            write!(out, "\x1b[{tip};{x}H{}{label}{reset}", button::style(Look::On, false))?;
+        }
 
         // Buttons on the left, the time on the right.
         self.buttons.clear();
         let row = l.dock;
         write!(out, "\x1b[{row};1H\x1b[2K")?;
+        if hidden {
+            return out.write_all(b"\x1b[?2026l");
+        }
         let play = if self.ended {
-            " ↻ Replay "
+            " ↻ Replay ".to_owned()
         } else if self.paused {
-            " ▶ Play "
+            " ▶ Play ".to_owned()
         } else {
-            " ‖ Pause "
+            " ‖ Pause ".to_owned()
         };
-        let mut items: Vec<(&str, Act, Look)> = vec![
-            (" « 10s ", Act::Skip(-10.0), Look::Plain),
-            (play, Act::Toggle, Look::On),
-            (" 10s » ", Act::Skip(10.0), Look::Plain),
+        let mut items: Vec<(String, Act, Look, u16)> = vec![
+            (" « 10s ".into(), Act::Skip(-10.0), Look::Plain, 1),
+            (play, Act::Toggle, Look::On, 1),
+            (" 10s » ".into(), Act::Skip(10.0), Look::Plain, 3),
         ];
         if FFPLAY.is_some() {
-            items.push((if self.muted { " ♪ Sound " } else { " ♪ Mute " }, Act::Mute, Look::Plain));
+            let sound =
+                if self.muted { " ♪ Muted ".into() } else { format!(" ♪ {}% ", self.volume) };
+            items.push((sound, Act::Mute, Look::Plain, 0));
+            items.push((" − ".into(), Act::Volume(-10), Look::Quiet, 0));
+            items.push((" + ".into(), Act::Volume(10), Look::Quiet, 3));
         }
-        items.push((" ✕ Close ", Act::Close, Look::Plain));
+        let speed = if self.speed.fract() == 0.0 {
+            format!(" {:.0}× ", self.speed)
+        } else {
+            format!(" {}× ", self.speed)
+        };
+        let look = if self.speed == 1.0 { Look::Plain } else { Look::On };
+        items.push((speed, Act::Speed(true), look, 3));
+        items.push((" ✕ Close ".into(), Act::Close, Look::Plain, 0));
         let mut x = 3u16;
-        for (label, act, look) in items {
-            let w = fmt::visible_width(label) as u16;
+        for (label, act, look, gap) in items {
+            let w = fmt::visible_width(&label) as u16;
+            if usize::from(x + w) + 16 > cols {
+                break;
+            }
             let style = button::style(look, button::over(self.hover, row, x, x + w));
             write!(out, "\x1b[{row};{x}H{style}{label}{reset}")?;
             self.buttons.push((row, x, x + w, act));
-            x += w + 1;
+            x += w + gap;
         }
-        let time = if self.probe.duration > 0.0 {
-            format!("{} / {}", clock(pos), clock(self.probe.duration))
+        let time = if duration > 0.0 {
+            format!("{} / {}", clock(pos), clock(duration))
         } else {
             clock(pos)
         };
@@ -521,7 +622,8 @@ impl<'a> Player<'a> {
         let (row, col) = self.hover?;
         let (bar_row, from, to) = self.layout.bar;
         if row == bar_row && (from..=to).contains(&col) {
-            return Some((row, from));
+            // Every cell: the time over the bar follows the pointer.
+            return Some((row, col));
         }
         self.buttons
             .iter()
@@ -541,6 +643,10 @@ fn key_act(KeyEvent { code, modifiers, .. }: KeyEvent) -> Option<Act> {
         KeyCode::Down => Act::Skip(-30.0),
         KeyCode::Up => Act::Skip(30.0),
         KeyCode::Char('m') => Act::Mute,
+        KeyCode::Char('+' | '=') => Act::Volume(10),
+        KeyCode::Char('-' | '_') => Act::Volume(-10),
+        KeyCode::Char('>' | '.') => Act::Speed(true),
+        KeyCode::Char('<' | ',') => Act::Speed(false),
         // 0–9 jump to that tenth, as on video sites.
         KeyCode::Char(c @ '0'..='9') => Act::Seek(f64::from(c as u8 - b'0') / 10.0),
         _ => return None,

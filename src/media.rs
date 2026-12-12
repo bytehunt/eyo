@@ -13,11 +13,11 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 
 use crate::fs::{Entry, Kind};
+use crate::term::input::{Input, Reader};
 use crate::term::{Geometry, Screen, kitty};
 use crate::ui::button::{self, Look};
 use crate::ui::fmt;
@@ -29,6 +29,11 @@ const WORKERS: usize = 3;
 /// Rows between two pages.
 const GAP: usize = 1;
 const NOTICE: Duration = Duration::from_secs(2);
+/// The strip under a picture: each thumbnail's cells, the step between them.
+const THUMB: (u16, u16) = (7, 3);
+const PITCH: u16 = 9;
+/// How long the slideshow shows each picture.
+const SLIDE: Duration = Duration::from_secs(4);
 /// A picture at a size in pixels.
 type Key = (PathBuf, (u32, u32));
 
@@ -81,6 +86,10 @@ enum Act {
     Close,
     Prev,
     Next,
+    /// Straight to this file, from the strip.
+    Show(usize),
+    /// Turn to the next picture by itself every few seconds, or stop.
+    Slideshow,
     Scroll(f32),
     /// A screenful, in this direction.
     Screen(f32),
@@ -105,6 +114,8 @@ enum Slot {
 }
 
 enum Done {
+    /// A thumbnail for the strip.
+    Thumb(PathBuf, Pixels),
     Picture(Key, Option<(Vec<u8>, (u32, u32))>),
     /// A photo's own small preview, to show while it decodes.
     Preview(Key, Vec<u8>, (u32, u32)),
@@ -131,6 +142,18 @@ struct Viewer<'a> {
     press: Option<(u16, u16, bool)>,
     next_id: u32,
     clear: bool,
+    /// The strip of thumbnails under a picture, by file, and the ids placed last time.
+    strip: HashMap<PathBuf, Thumb>,
+    strip_placed: Vec<u32>,
+    /// When the slideshow last turned, while it runs.
+    slideshow: Option<Instant>,
+}
+
+enum Thumb {
+    Pending,
+    Ready(Pixels),
+    Sent(u32),
+    Failed,
 }
 
 /// A PDF being read.
@@ -254,6 +277,9 @@ impl<'a> Viewer<'a> {
             press: None,
             next_id: 0x2000_0000,
             clear: false,
+            strip: HashMap::new(),
+            strip_placed: Vec::new(),
+            slideshow: None,
         };
         viewer.load();
         viewer
@@ -271,12 +297,27 @@ impl<'a> Viewer<'a> {
         self.doc = (entry.kind() == Kind::Pdf).then(|| Doc::open(&entry.path));
     }
 
+    /// Where the picture goes: the screen less the bars, and less the strip
+    /// of thumbnails when there are several pictures and the room for it.
+    fn area(&self, geo: Geometry) -> Area {
+        let mut a = Area::new(geo);
+        if self.has_strip(a) {
+            a.rows -= THUMB.1 + 2;
+        }
+        a
+    }
+
+    fn has_strip(&self, a: Area) -> bool {
+        !a.narrow && self.doc.is_none() && self.entries.len() > 1 && a.rows >= 18
+    }
+
     fn id(&mut self) -> u32 {
         self.next_id = self.next_id.wrapping_add(1).max(0x2000_0000);
         self.next_id
     }
 
     fn run(&mut self, screen: &mut Screen) -> io::Result<()> {
+        let mut input = Reader::new();
         let mut dirty = true;
         let mut geo = Geometry::detect();
         let mut frame = Vec::with_capacity(16 << 10);
@@ -302,13 +343,25 @@ impl<'a> Viewer<'a> {
             } else {
                 Duration::from_millis(500)
             };
-            if !event::poll(wait)? {
+            // The slideshow turns by itself, and waits no longer than its next turn.
+            let wait = match self.slideshow {
+                Some(at) if at.elapsed() >= SLIDE => {
+                    self.act(Act::Next, geo);
+                    self.slideshow = Some(Instant::now());
+                    dirty = true;
+                    continue;
+                }
+                Some(at) => wait.min(SLIDE - at.elapsed()),
+                None => wait,
+            };
+            if !input.poll(wait)? {
                 dirty |= busy
                     || waiting
                     || self.notice.take_if(|(_, at)| at.elapsed() >= NOTICE).is_some();
                 continue;
             }
-            let act = match event::read()? {
+            let Input::Event(event) = input.read()? else { continue };
+            let act = match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => self.key(key),
                 // A moving pointer only redraws when it crosses a button.
                 Event::Mouse(m) if m.kind == MouseEventKind::Moved => {
@@ -322,9 +375,7 @@ impl<'a> Viewer<'a> {
                     self.mouse(m)
                 }
                 Event::Resize(..) => {
-                    while event::poll(Duration::from_millis(40))?
-                        && matches!(event::read()?, Event::Resize(..))
-                    {}
+                    input.settle_resize(Duration::from_millis(40))?;
                     geo = Geometry::detect();
                     self.clear = true;
                     None
@@ -360,6 +411,13 @@ impl<'a> Viewer<'a> {
                     if let Some(slot @ Slot::Pending) = self.pictures.get_mut(&key) {
                         *slot = Slot::Ready(Pixels::Fresh(png), size, false);
                     }
+                }
+                Done::Thumb(path, pixels) => {
+                    let thumb = match pixels {
+                        Pixels::None => Thumb::Failed,
+                        pixels => Thumb::Ready(pixels),
+                    };
+                    self.strip.insert(path, thumb);
                 }
                 Done::Page(path, page, width, png) => {
                     let Some(doc) = self.doc.as_mut().filter(|d| d.path == path) else { continue };
@@ -417,6 +475,7 @@ impl<'a> Viewer<'a> {
             KeyCode::Char('w') => Act::FitWidth,
             KeyCode::Char('z') => Act::FitPage,
             KeyCode::Char('o') | KeyCode::Enter => Act::Open,
+            KeyCode::Char('s') if !doc => Act::Slideshow,
             _ => return None,
         })
     }
@@ -435,7 +494,7 @@ impl<'a> Viewer<'a> {
     fn mouse(&mut self, m: MouseEvent) -> Option<Act> {
         let (row, col) = (m.row + 1, m.column + 1);
         let geo = Geometry::detect();
-        let a = Area::new(geo);
+        let a = self.area(geo);
         match m.kind {
             MouseEventKind::ScrollDown if self.doc.is_some() => Some(Act::Scroll(3.0)),
             MouseEventKind::ScrollUp if self.doc.is_some() => Some(Act::Scroll(-3.0)),
@@ -493,7 +552,7 @@ impl<'a> Viewer<'a> {
 
     /// Do `act`; true to close.
     fn act(&mut self, act: Act, geo: Geometry) -> bool {
-        let a = Area::new(geo);
+        let a = self.area(geo);
         match act {
             Act::Close => return true,
             Act::Prev | Act::Next => {
@@ -503,6 +562,18 @@ impl<'a> Viewer<'a> {
                     self.index = (self.index as isize + by).rem_euclid(n) as usize;
                     self.load();
                 }
+            }
+            Act::Show(i) => {
+                if i != self.index && i < self.entries.len() {
+                    self.index = i;
+                    self.load();
+                }
+            }
+            Act::Slideshow => {
+                self.slideshow = match self.slideshow {
+                    Some(_) => None,
+                    None => Some(Instant::now()),
+                };
             }
             Act::Open => {
                 let entry = self.entry();
@@ -566,7 +637,7 @@ impl<'a> Viewer<'a> {
     }
 
     fn draw(&mut self, out: &mut Vec<u8>, geo: Geometry) -> io::Result<()> {
-        let a = Area::new(geo);
+        let a = self.area(geo);
         out.extend_from_slice(b"\x1b[?2026h");
         if std::mem::take(&mut self.clear) {
             kitty::free(out)?;
@@ -576,6 +647,8 @@ impl<'a> Viewer<'a> {
                 doc.sent.clear();
                 doc.placed.clear();
             }
+            self.strip.retain(|_, s| !matches!(s, Thumb::Sent(_)));
+            self.strip_placed.clear();
         }
         for r in 1..=geo.rows {
             write!(out, "\x1b[{r};1H\x1b[2K")?;
@@ -583,6 +656,7 @@ impl<'a> Viewer<'a> {
         self.buttons.clear();
         let detail =
             if self.doc.is_some() { self.pdf(out, a, geo)? } else { self.picture(out, a, geo)? };
+        self.strip(out, a, geo)?;
         self.header(out, a, geo)?;
         self.footer(out, a, geo, &detail)?;
         out.extend_from_slice(b"\x1b[?2026l");
@@ -635,7 +709,6 @@ impl<'a> Viewer<'a> {
         geo: Geometry,
         detail: &str,
     ) -> io::Result<()> {
-        let t = theme::get();
         let (subtle, reset) = (ansi::subtle(), ansi::RESET);
         let many = self.entries.len() > 1;
         let doc = self.doc.is_some();
@@ -684,42 +757,106 @@ impl<'a> Viewer<'a> {
             return Ok(());
         }
 
+        // A computer: a bar of buttons, like a photo app's, and the details
+        // (which picture, which page) on the right.
         let row = geo.rows.saturating_sub(1).max(1);
-        let key = ansi::fg(t.fg);
-        let mut items: Vec<(String, String, Act)> = Vec::new();
+        let mut items: Vec<(String, Act, Look, u16)> = Vec::new();
         if many {
-            items.push(("←→".into(), if doc { "file" } else { "next" }.into(), Act::Next));
+            items.push((" ‹ Prev ".into(), Act::Prev, Look::Plain, 1));
+            items.push((" Next › ".into(), Act::Next, Look::Plain, 3));
         }
-        if doc {
-            items.push(("j k".into(), "scroll".into(), Act::Screen(1.0)));
-            items.push(("−".into(), String::new(), Act::Zoom(0.8)));
-            items.push(("+".into(), "zoom".into(), Act::Zoom(1.25)));
-            items.push(("w".into(), "fit".into(), Act::FitWidth));
+        if let Some(doc) = &self.doc {
+            let zoom = format!(" {:.0}% ", doc.zoom * 100.0);
+            items.push((" − ".into(), Act::Zoom(0.8), Look::Quiet, 0));
+            items.push((zoom, Act::ZoomReset, Look::Plain, 0));
+            items.push((" + ".into(), Act::Zoom(1.25), Look::Quiet, 2));
+            items.push((" Fit Width ".into(), Act::FitWidth, Look::Plain, 1));
+            items.push((" Fit Page ".into(), Act::FitPage, Look::Plain, 3));
+        } else if many {
+            let (label, look) = if self.slideshow.is_some() {
+                (" ‖ Stop Slideshow ", Look::On)
+            } else {
+                (" ▶ Slideshow ", Look::Plain)
+            };
+            items.push((label.into(), Act::Slideshow, look, 3));
         }
-        items.push(("o".into(), "open in app".into(), Act::Open));
-        items.push(("q".into(), "back".into(), Act::Close));
-        let mut col = 3u16;
-        write!(out, "\x1b[{row};{col}H")?;
+        items.push((" ↗ Open in App ".into(), Act::Open, Look::Plain, 1));
+        items.push((" ✕ Close ".into(), Act::Close, Look::Plain, 0));
         let right_w = fmt::visible_width(&detail) as u16;
-        for (k, label, act) in items {
-            let text = if label.is_empty() { k.clone() } else { format!("{k} {label}") };
-            let w = text.chars().count() as u16;
-            if col + w + 2 + right_w + 3 > cols {
+        let mut col = 3u16;
+        for (label, act, look, gap) in items {
+            let w = fmt::visible_width(&label) as u16;
+            if col + w + right_w + 4 > cols {
                 break;
             }
-            // A hint is a button: under the pointer it fills like one.
-            if button::over(self.hover, row, col, col + w) {
-                write!(out, "{}{text}{reset}", button::style(Look::Quiet, true))?;
-            } else if label.is_empty() {
-                write!(out, "{key}{k}{reset}")?;
-            } else {
-                write!(out, "{key}{k}{reset} {subtle}{label}{reset}")?;
-            }
-            write!(out, "{}", if label.is_empty() { " " } else { "   " })?;
+            let style = button::style(look, button::over(self.hover, row, col, col + w));
+            write!(out, "\x1b[{row};{col}H{style}{label}{reset}")?;
             self.buttons.push((row, col, col + w, act));
-            col += w + if label.is_empty() { 1 } else { 3 };
+            col += w + gap;
         }
         write!(out, "\x1b[{row};{}H{detail}", cols.saturating_sub(right_w + 2) + 1)?;
+        Ok(())
+    }
+
+    /// Thumbnails of the pictures around this one under it, the current one
+    /// underlined; a click shows that one.
+    fn strip(&mut self, out: &mut Vec<u8>, a: Area, geo: Geometry) -> io::Result<()> {
+        let mut placed = Vec::new();
+        if self.has_strip(Area::new(geo)) && self.doc.is_none() {
+            let n = self.entries.len();
+            let count = usize::from((a.cols / PITCH).max(1)).min(n);
+            let first = self.index.saturating_sub(count / 2).min(n - count);
+            let left = a.left + (a.cols.saturating_sub(count as u16 * PITCH)) / 2 + 1;
+            let top = a.top + a.rows + 1;
+            let px = geo.px(THUMB.0, THUMB.1);
+            let (accent, subtle, reset) = (ansi::accent(), ansi::subtle(), ansi::RESET);
+            for slot in 0..count {
+                let i = first + slot;
+                let entry = &self.entries[i];
+                let col = left + slot as u16 * PITCH;
+                if !self.strip.contains_key(&entry.path) {
+                    self.strip.insert(entry.path.clone(), Thumb::Pending);
+                    let (tx, entry, medium) = (self.tx.clone(), entry.clone(), self.thumbs.medium);
+                    std::thread::spawn(move || {
+                        let thumbs = Thumbs { cache: crate::fs::Cache::open(), medium };
+                        let pixels = thumbs.get(&entry, px);
+                        let _ = tx.send(Done::Thumb(entry.path, pixels));
+                    });
+                }
+                if matches!(self.strip.get(&entry.path), Some(Thumb::Ready(_))) {
+                    let Some(Thumb::Ready(pixels)) = self.strip.remove(&entry.path) else {
+                        unreachable!()
+                    };
+                    let id = self.id();
+                    self.thumbs.upload(out, id, &pixels)?;
+                    self.strip.insert(entry.path.clone(), Thumb::Sent(id));
+                }
+                match self.strip.get(&entry.path) {
+                    Some(&Thumb::Sent(id)) => {
+                        write!(out, "\x1b[{top};{col}H")?;
+                        kitty::put(out, id, None, Some(THUMB))?;
+                        placed.push(id);
+                    }
+                    _ => {
+                        let mid = top + THUMB.1 / 2;
+                        write!(out, "\x1b[{mid};{}H{subtle}·{reset}", col + THUMB.0 / 2)?;
+                    }
+                }
+                // The current one underlined; every row of a thumbnail is a button.
+                let mark = top + THUMB.1;
+                if i == self.index {
+                    let bar = "━".repeat(usize::from(THUMB.0));
+                    write!(out, "\x1b[{mark};{col}H{accent}{bar}{reset}")?;
+                }
+                for row in top..=mark {
+                    self.buttons.push((row, col, col + THUMB.0, Act::Show(i)));
+                }
+            }
+        }
+        for id in self.strip_placed.iter().filter(|id| !placed.contains(id)) {
+            kitty::unplace(out, *id)?;
+        }
+        self.strip_placed = placed;
         Ok(())
     }
 
