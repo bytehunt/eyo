@@ -29,7 +29,7 @@ stdenv.mkDerivation {
   inherit (release) version;
 
   src = fetchurl {
-    url = "https://github.com/pwnwriter/eyo/releases/download/v${release.version}/${name}.tar.gz";
+    url = "https://github.com/bytehunt/eyo/releases/download/v${release.version}/${name}.tar.gz";
     sha256 = release.sha256.${system};
   };
 

@@ -18,7 +18,7 @@ Thumbnails of images, PDF pages, video frames, code and folders, right in your t
 and falls back to clean text everywhere else.
 
 ```sh
-nix run github:pwnwriter/lsx -- open
+nix run github:bytehunt/eyo -- open
 ```
 
 ## ✨ What's inside
@@ -194,11 +194,11 @@ eyo --json src | jq -r 'select(.git == "modified") | .path'
 ## ❄️ Install
 
 ```sh
-nix profile install github:pwnwriter/lsx
-cargo install --git https://github.com/pwnwriter/lsx   # needs poppler + ffmpegthumbnailer for PDF/video thumbnails
+nix profile install github:bytehunt/eyo
+cargo install --git https://github.com/bytehunt/eyo   # needs poppler + ffmpegthumbnailer for PDF/video thumbnails
 ```
 
-Or grab a binary from [Releases](https://github.com/pwnwriter/lsx/releases): Linux (x86_64, arm64) and macOS (Apple
+Or grab a binary from [Releases](https://github.com/bytehunt/eyo/releases): Linux (x86_64, arm64) and macOS (Apple
 Silicon, Intel). The `-musl` builds are fully static and run on any Linux, but are slower on big folders.
 
 <details>
@@ -206,7 +206,7 @@ Silicon, Intel). The `-musl` builds are fully static and run on any Linux, but a
 
 ```nix
 {
-  inputs.eyo.url = "github:pwnwriter/lsx";
+  inputs.eyo.url = "github:bytehunt/eyo";
   imports = [ inputs.eyo.homeModules.default ];
 
   programs.eyo = {
