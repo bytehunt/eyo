@@ -9,9 +9,9 @@ use super::preview;
 use super::state::{Clip, Pane, Prompt, State};
 use super::tabs::Tabs;
 use super::{Hit, Tap, Ui, clipboard, sidebar};
-use crate::fs::{Entry, SortKey};
+use crate::fs::{Entry, Kind, SortKey};
 use crate::ui::button::{self, Look};
-use crate::ui::{ansi, fmt};
+use crate::ui::{ansi, fmt, icons};
 use crate::view::Ctx;
 
 const TILE: u16 = 14;
@@ -413,10 +413,7 @@ fn entry_row<'s>(
         fmt::name_style(entry),
         ""
     )?;
-    if let Some(key) = ui.images.want(scope, &ctx.thumbs, entry, ui.geo.px(2, 1)) {
-        placements.push(Placement { key, row, col: x + 1, cols: 2, rows: 1 });
-    }
-    Ok(())
+    row_icon(out, ui, (ctx, scope), entry, (row, x + 1), bg, placements)
 }
 
 /// Finder's column view: the parent folder, this folder, and a preview.
@@ -512,9 +509,7 @@ fn parent_column<'s>(
             "\x1b[{row};{x0}H{bg}    {style}{name}{reset}{bg}{:pad$}{subtle}{chevron}{reset}{bg} {reset}",
             ""
         )?;
-        if let Some(key) = ui.images.want(scope, &ctx.thumbs, entry, ui.geo.px(2, 1)) {
-            placements.push(Placement { key, row, col: x0 + 1, cols: 2, rows: 1 });
-        }
+        row_icon(out, ui, (ctx, scope), entry, (row, x0 + 1), &bg, placements)?;
         if is_dir {
             ui.buttons.push((row - 1, x0 - 1, x0 - 1 + width, Tap::Go(entry.path.clone())));
         }
@@ -1348,6 +1343,29 @@ fn clip(text: &str, max: usize) -> String {
     out.push('…');
     out.push_str(ansi::RESET);
     out
+}
+
+/// A row's little icon: the real thing for pictures, videos and PDFs, a
+/// glyph in mini.icons' style for the rest (crisper at this size), or a
+/// thumbnail for everything when the font has no icons.
+fn row_icon<'s>(
+    out: &mut impl Write,
+    ui: &mut Ui,
+    (ctx, scope): (&'s Ctx, &rayon::Scope<'s>),
+    entry: &Entry,
+    (row, col): (u16, u16),
+    bg: &str,
+    placements: &mut Vec<Placement>,
+) -> io::Result<()> {
+    let visual = matches!(entry.kind(), Kind::Image | Kind::Vector | Kind::Video | Kind::Pdf);
+    if icons::on() && !visual {
+        let (glyph, color) = icons::glyph(entry);
+        return write!(out, "\x1b[{row};{col}H{bg}{}{glyph}{}", ansi::fg(color), ansi::RESET);
+    }
+    if let Some(key) = ui.images.want(scope, &ctx.thumbs, entry, ui.geo.px(2, 1)) {
+        placements.push(Placement { key, row, col, cols: 2, rows: 1 });
+    }
+    Ok(())
 }
 
 /// The row or tile under the pointer: the background nudged towards the accent.

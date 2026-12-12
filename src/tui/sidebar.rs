@@ -36,14 +36,14 @@ pub fn sections() -> Vec<Section> {
     let home = std::env::home_dir();
     let mut favorites = Vec::new();
     if let Some(home) = &home {
-        favorites.push(place("Home", ('\u{f015}', '⌂'), home.clone()));
+        favorites.push(place("Home", ('\u{f02dc}', '⌂'), home.clone()));
         let named: [(&str, &[&str], (char, char)); 6] = [
-            ("Desktop", &["Desktop"], ('\u{f108}', '▭')),
-            ("Documents", &["Documents"], ('\u{f15c}', '▤')),
-            ("Downloads", &["Downloads"], ('\u{f019}', '↓')),
-            ("Pictures", &["Pictures"], ('\u{f03e}', '▣')),
-            ("Music", &["Music"], ('\u{f001}', '♪')),
-            ("Videos", &["Videos", "Movies"], ('\u{f03d}', '▶')),
+            ("Desktop", &["Desktop"], ('\u{f0379}', '▭')),
+            ("Documents", &["Documents"], ('\u{f0219}', '▤')),
+            ("Downloads", &["Downloads"], ('\u{f024d}', '↓')),
+            ("Pictures", &["Pictures"], ('\u{f024f}', '▣')),
+            ("Music", &["Music"], ('\u{f1359}', '♪')),
+            ("Videos", &["Videos", "Movies"], ('\u{f0567}', '▶')),
         ];
         for (label, dirs, glyph) in named {
             if let Some(dir) = dirs.iter().map(|d| home.join(d)).find(|d| d.is_dir()) {
@@ -52,13 +52,13 @@ pub fn sections() -> Vec<Section> {
         }
     }
 
-    let mut places = vec![place("Computer", ('\u{f0a0}', '◆'), PathBuf::from("/"))];
+    let mut places = vec![place("Computer", ('\u{f02ca}', '◆'), PathBuf::from("/"))];
     if let Some(trash) = trash(home.as_deref()) {
-        places.push(place("Trash", ('\u{f1f8}', '♻'), trash));
+        places.push(place("Trash", ('\u{f0a7a}', '♻'), trash));
     }
     places.extend(volumes().into_iter().map(|dir| {
         let label = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        place(&label, ('\u{f287}', '⏏'), dir)
+        place(&label, ('\u{f0553}', '⏏'), dir)
     }));
 
     let taken: Vec<PathBuf> = favorites.iter().chain(&places).map(|p| p.path.clone()).collect();
@@ -68,7 +68,7 @@ pub fn sections() -> Vec<Section> {
             let label = dir
                 .file_name()
                 .map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
-            place(&label, ('\u{f017}', '◷'), dir)
+            place(&label, ('\u{f0150}', '◷'), dir)
         })
         .collect();
 
